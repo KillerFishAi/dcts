@@ -1,0 +1,6 @@
+{
+  "name": "东财天枢 · PIVOT",
+  "description": "东财天枢 · PIVOT 自动化运营与无损补丁构建工作台",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
