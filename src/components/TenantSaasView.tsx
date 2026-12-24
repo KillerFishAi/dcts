@@ -15,6 +15,9 @@ import {
   Send,
   Settings2,
   X,
+  BookOpen,
+  BarChart3,
+  FileSpreadsheet,
 } from 'lucide-react';
 import {
   SAAS_PLAN_PRESETS,
@@ -28,18 +31,29 @@ import {
   getTenantEffectiveStatus,
   isEnterpriseVipTenant,
 } from '../engine/tenantEngine';
+import {
+  DEFAULT_PROXY_IP_UNIT_PRICE_RMB,
+  buildBillingCsv,
+  buildBillingSummaryReport,
+  buildDemoBillingSeed,
+  unitPricePer1kToPerIp,
+  unitPricePerIpToPer1k,
+} from '../engine/billingEngine';
 
 interface TenantSaasViewProps {
   tenants: TenantAccount[];
   setTenants: React.Dispatch<React.SetStateAction<TenantAccount[]>>;
   saasSettings: SaasServerSettings;
   setSaasSettings: React.Dispatch<React.SetStateAction<SaasServerSettings>>;
+  proxyIpUnitPriceRmb?: number;
+  onUpdateProxyIpUnitPriceRmb?: (perIpRmb: number) => void;
   adminReadyAccountsCount: number;
   adminLikeHCount: number;
   previewTenantId: string | null;
   onSelectPreviewTenant: (tenantId: string | null) => void;
   onExportFullZip: () => void;
   onExportPatchZip: () => void;
+  onOpenVipGuide?: () => void;
 }
 
 export const TenantSaasView: React.FC<TenantSaasViewProps> = ({
@@ -47,12 +61,15 @@ export const TenantSaasView: React.FC<TenantSaasViewProps> = ({
   setTenants,
   saasSettings,
   setSaasSettings,
+  proxyIpUnitPriceRmb,
+  onUpdateProxyIpUnitPriceRmb,
   adminReadyAccountsCount,
   adminLikeHCount,
   previewTenantId,
   onSelectPreviewTenant,
   onExportFullZip,
   onExportPatchZip,
+  onOpenVipGuide,
 }) => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('Zmt' + Math.floor(100000 + Math.random() * 899999));
@@ -74,6 +91,48 @@ export const TenantSaasView: React.FC<TenantSaasViewProps> = ({
   );
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [editingVipTenant, setEditingVipTenant] = useState<TenantAccount | null>(null);
+  const [billingDays, setBillingDays] = useState<7 | 30>(30);
+  const [billingTab, setBillingTab] = useState<'tenant' | 'day'>('tenant');
+  const [pricePer1kText, setPricePer1kText] = useState<string>(() =>
+    unitPricePerIpToPer1k(proxyIpUnitPriceRmb ?? DEFAULT_PROXY_IP_UNIT_PRICE_RMB).toFixed(2)
+  );
+
+  const effectivePerIpRmb = unitPricePer1kToPerIp(
+    Number.isFinite(Number(pricePer1kText))
+      ? Number(pricePer1kText)
+      : unitPricePerIpToPer1k(proxyIpUnitPriceRmb ?? DEFAULT_PROXY_IP_UNIT_PRICE_RMB)
+  );
+  const demoBillingSeed = React.useMemo(() => buildDemoBillingSeed(tenants), [tenants]);
+  const billingReport = React.useMemo(
+    () =>
+      buildBillingSummaryReport({
+        dailyTenantRows: demoBillingSeed.dailyTenantRows,
+        dailyProxyRows: demoBillingSeed.dailyProxyRows,
+        tenants,
+        unitPricePerIpRmb: effectivePerIpRmb,
+        daysWindow: billingDays,
+      }),
+    [demoBillingSeed, tenants, effectivePerIpRmb, billingDays]
+  );
+
+  const handlePricePer1kChange = (raw: string) => {
+    setPricePer1kText(raw);
+    const num = Number(raw);
+    if (Number.isFinite(num) && num >= 0 && onUpdateProxyIpUnitPriceRmb) {
+      onUpdateProxyIpUnitPriceRmb(unitPricePer1kToPerIp(num));
+    }
+  };
+
+  const handleExportBillingCsv = () => {
+    const csv = buildBillingCsv(billingReport);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `eastmoney_billing_${billingDays}d.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
 
   const capacity = evaluateClusterTenantCapacity(tenants);
 
@@ -476,6 +535,17 @@ export const TenantSaasView: React.FC<TenantSaasViewProps> = ({
                 体验租户工作台 ({firstActiveTenant.displayName})
               </button>
             )
+          )}
+          {onOpenVipGuide && (
+            <button
+              type="button"
+              id="saas-open-vip-guide-btn"
+              onClick={onOpenVipGuide}
+              className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-[#1A1510] hover:bg-[#261E15] text-[#F5C77E] border border-[#F5C77E]/35 flex items-center gap-1.5 cursor-pointer transition-colors"
+            >
+              <BookOpen className="w-3.5 h-3.5 text-[#F5C77E]" />
+              VIP 图文教程 (网页/导出HTML)
+            </button>
           )}
           <button
             type="button"
@@ -934,6 +1004,227 @@ export const TenantSaasView: React.FC<TenantSaasViewProps> = ({
               })}
             </tbody>
           </table>
+        </div>
+      </div>
+
+      {/* Persistent Daily & Per-Tenant Usage and Cost Billing Panel */}
+      <div
+        id="saas-billing-ledger-card"
+        className="bg-[#120D0F] border border-orange-500/[0.16] rounded-2xl p-4 space-y-3.5"
+      >
+        <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <BarChart3 className="w-4 h-4 text-[#FF6A1A]" />
+              <h2 className="text-sm font-bold text-white">
+                按天 / 按租户持久化账单与成本核算（jobs_state.db 持久化 · 重启不归零）
+              </h2>
+            </div>
+            <p className="text-[11px] text-zinc-400 mt-0.5">
+              服务端每 15 秒增量落盘代理实扣 IP 与各租户交付量，按权重分摊每户真实成本；导出端管理员顶栏点「📊 账单统计」即看实时真账本。
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <label
+              htmlFor="saas-billing-price-1k"
+              className="inline-flex items-center gap-1.5 bg-[#0A0708] border border-orange-500/20 rounded-lg px-2.5 py-1 text-zinc-300"
+            >
+              <span>每千 IP 单价</span>
+              <input
+                id="saas-billing-price-1k"
+                type="number"
+                step="0.01"
+                min={0}
+                max={1000}
+                value={pricePer1kText}
+                onChange={(e) => handlePricePer1kChange(e.target.value)}
+                className="w-16 bg-transparent text-right font-mono font-semibold text-[#FF8A3D] focus:outline-none"
+              />
+              <span className="text-zinc-500">元</span>
+            </label>
+            <button
+              type="button"
+              id="saas-billing-win-7"
+              onClick={() => setBillingDays(7)}
+              className={`px-2.5 py-1 rounded-lg border font-mono cursor-pointer transition-colors ${
+                billingDays === 7
+                  ? 'bg-[#FF6A1A]/20 border-[#FF6A1A]/60 text-orange-200 font-semibold'
+                  : 'bg-[#0A0708] border-white/10 text-zinc-400 hover:text-white'
+              }`}
+            >
+              近 7 天
+            </button>
+            <button
+              type="button"
+              id="saas-billing-win-30"
+              onClick={() => setBillingDays(30)}
+              className={`px-2.5 py-1 rounded-lg border font-mono cursor-pointer transition-colors ${
+                billingDays === 30
+                  ? 'bg-[#FF6A1A]/20 border-[#FF6A1A]/60 text-orange-200 font-semibold'
+                  : 'bg-[#0A0708] border-white/10 text-zinc-400 hover:text-white'
+              }`}
+            >
+              近 30 天
+            </button>
+            <button
+              type="button"
+              id="saas-billing-export-csv"
+              onClick={handleExportBillingCsv}
+              className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/35 inline-flex items-center gap-1 cursor-pointer"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              导出 CSV 对账单
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs font-mono">
+          <div className="bg-[#0A0708] border border-orange-500/15 rounded-xl p-3">
+            <div className="text-zinc-500">今日预估花费</div>
+            <div
+              id="saas-billing-today-cost"
+              className="text-xl font-bold text-[#FF8A3D] mt-0.5 tabular-nums"
+            >
+              ¥{billingReport.today.cost_rmb.toFixed(2)}
+            </div>
+            <div className="text-[11px] text-zinc-400 mt-0.5">
+              {billingReport.today.jobs_completed} 篇 · {billingReport.today.reads.toLocaleString()} 阅读
+            </div>
+          </div>
+          <div className="bg-[#0A0708] border border-orange-500/15 rounded-xl p-3">
+            <div className="text-zinc-500">今日实扣 IP / 复用</div>
+            <div className="text-xl font-bold text-emerald-400 mt-0.5 tabular-nums">
+              {billingReport.today.billed_ips.toLocaleString()} IP
+            </div>
+            <div className="text-[11px] text-zinc-400 mt-0.5">
+              实扣复用 {billingReport.today.reuse_ratio.toFixed(2)}x
+            </div>
+          </div>
+          <div className="bg-[#0A0708] border border-orange-500/15 rounded-xl p-3">
+            <div className="text-zinc-500">近 {billingDays} 天累计花费</div>
+            <div
+              id="saas-billing-period-cost"
+              className="text-xl font-bold text-white mt-0.5 tabular-nums"
+            >
+              ¥{billingReport.period_total.cost_rmb.toFixed(2)}
+            </div>
+            <div className="text-[11px] text-zinc-400 mt-0.5">
+              均价 ¥{billingReport.period_total.avg_cost_per_job_rmb.toFixed(2)}/篇 · 实扣{' '}
+              {billingReport.period_total.billed_ips.toLocaleString()} IP
+            </div>
+          </div>
+          <div className="bg-[#0A0708] border border-orange-500/15 rounded-xl p-3">
+            <div className="text-zinc-500">按日均推算月成本</div>
+            <div className="text-xl font-bold text-amber-300 mt-0.5 tabular-nums">
+              ¥{billingReport.period_total.projected_30d_rmb.toFixed(2)}
+            </div>
+            <div className="text-[11px] text-zinc-400 mt-0.5">
+              活跃 {billingReport.period_total.active_days} 天 · 复用{' '}
+              {billingReport.period_total.reuse_ratio.toFixed(2)}x
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 text-xs">
+          <button
+            type="button"
+            id="saas-billing-tab-tenant"
+            onClick={() => setBillingTab('tenant')}
+            className={`px-3 py-1.5 rounded-lg border cursor-pointer transition-colors ${
+              billingTab === 'tenant'
+                ? 'bg-gradient-to-r from-[#FF6A1A] to-[#DC2626] text-white border-[#FF8A3D]/60 font-semibold'
+                : 'bg-[#0A0708] border-white/10 text-zinc-400 hover:text-white'
+            }`}
+          >
+            按租户核算 ({billingReport.by_tenant.length})
+          </button>
+          <button
+            type="button"
+            id="saas-billing-tab-day"
+            onClick={() => setBillingTab('day')}
+            className={`px-3 py-1.5 rounded-lg border cursor-pointer transition-colors ${
+              billingTab === 'day'
+                ? 'bg-gradient-to-r from-[#FF6A1A] to-[#DC2626] text-white border-[#FF8A3D]/60 font-semibold'
+                : 'bg-[#0A0708] border-white/10 text-zinc-400 hover:text-white'
+            }`}
+          >
+            按天走势明细 ({billingReport.by_day.length} 天)
+          </button>
+        </div>
+
+        <div className="overflow-x-auto border border-orange-500/10 rounded-xl bg-[#0A0708]">
+          {billingTab === 'tenant' ? (
+            <table id="saas-billing-tenant-table" className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-orange-500/10 text-zinc-400 bg-[#0D090B]">
+                  <th className="py-2 px-3 font-medium">租户 / 备注</th>
+                  <th className="py-2 px-3 font-medium">完成篇数</th>
+                  <th className="py-2 px-3 font-medium">阅读 / 点赞 / 评论</th>
+                  <th className="py-2 px-3 font-medium">分摊实扣 IP</th>
+                  <th className="py-2 px-3 font-medium">单篇均价</th>
+                  <th className="py-2 px-3 font-medium text-right">预估成本</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/5 font-mono">
+                {billingReport.by_tenant.map((row) => (
+                  <tr key={row.tenant} className="hover:bg-white/[0.02]">
+                    <td className="py-2 px-3 font-sans">
+                      <div className="font-semibold text-white">{row.display_name}</div>
+                      <div className="text-[11px] font-mono text-zinc-500">{row.tenant}</div>
+                    </td>
+                    <td className="py-2 px-3 text-zinc-200">{row.jobs_completed} 篇</td>
+                    <td className="py-2 px-3 text-zinc-300">
+                      {row.reads.toLocaleString()} /{' '}
+                      <span className="text-emerald-400">{row.likes}</span> /{' '}
+                      <span className="text-indigo-300">{row.comments}</span>
+                    </td>
+                    <td className="py-2 px-3 text-orange-200">
+                      {row.est_billed_ips.toLocaleString()}
+                    </td>
+                    <td className="py-2 px-3 text-zinc-400">
+                      ¥{row.avg_cost_per_job_rmb.toFixed(2)}
+                    </td>
+                    <td className="py-2 px-3 text-right font-bold text-[#FF8A3D]">
+                      ¥{row.cost_rmb.toFixed(2)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : (
+            <table id="saas-billing-day-table" className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-orange-500/10 text-zinc-400 bg-[#0D090B]">
+                  <th className="py-2 px-3 font-medium">日期</th>
+                  <th className="py-2 px-3 font-medium">完成篇数</th>
+                  <th className="py-2 px-3 font-medium">阅读 / 点赞 / 评论</th>
+                  <th className="py-2 px-3 font-medium">提取 / 实扣 IP</th>
+                  <th className="py-2 px-3 font-medium">复用倍率</th>
+                  <th className="py-2 px-3 font-medium text-right">当日成本</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/5 font-mono">
+                {billingReport.by_day.map((row) => (
+                  <tr key={row.day} className="hover:bg-white/[0.02]">
+                    <td className="py-2 px-3 text-white font-semibold">{row.day}</td>
+                    <td className="py-2 px-3 text-zinc-200">{row.jobs_completed} 篇</td>
+                    <td className="py-2 px-3 text-zinc-300">
+                      {row.reads.toLocaleString()} /{' '}
+                      <span className="text-emerald-400">{row.likes}</span> /{' '}
+                      <span className="text-indigo-300">{row.comments}</span>
+                    </td>
+                    <td className="py-2 px-3 text-orange-200">
+                      {row.extracted_ips.toLocaleString()} / {row.billed_ips.toLocaleString()}
+                    </td>
+                    <td className="py-2 px-3 text-emerald-400">{row.reuse_ratio.toFixed(2)}x</td>
+                    <td className="py-2 px-3 text-right font-bold text-[#FF8A3D]">
+                      ¥{row.cost_rmb.toFixed(2)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
       </div>
 

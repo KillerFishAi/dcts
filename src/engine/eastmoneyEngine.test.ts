@@ -22,6 +22,20 @@ import {
   generateRandomStockNickname,
   AccountItem,
 } from './eastmoneyEngine';
+import {
+  GUIDE_STEP1_ANNOTATIONS,
+  GUIDE_STEP2_ANNOTATIONS,
+  buildStandaloneVipGuideHtml,
+} from './vipGuideHtmlBuilder';
+import {
+  DEFAULT_PROXY_IP_UNIT_PRICE_RMB,
+  allocateBilledIpsAcrossTenants,
+  buildBillingCsv,
+  buildBillingSummaryReport,
+  calculateProxyCostRmb,
+  unitPricePer1kToPerIp,
+  unitPricePerIpToPer1k,
+} from './billingEngine';
 
 test('extractUrlId extracts URL编号 from standard EastMoney Caifuhao URLs', () => {
   assert.equal(
@@ -706,7 +720,7 @@ test('supports Qingguo (青果) JSON/TXT proxy parsing, configurable proxy_ttl_s
   assert.ok(files['proxy_pool.py'].includes('item.get("server")'));
   assert.ok(files['proxy_pool.py'].includes('re.finditer'));
 
-  assert.ok(files['main_engine.py'].includes('timeout=11000'));
+  assert.ok(files['main_engine.py'].includes('timeout=8500'));
   assert.ok(files['main_engine.py'].includes('scroll_steps'));
   assert.ok(files['main_engine.py'].includes('for attempt in range(3)'));
   assert.ok(files['main_engine.py'].includes('"anonflow"'));
@@ -1815,8 +1829,8 @@ test('Goal 1: sliding Worker Pool, jitter outside semaphores, LRU static asset c
   assert.ok(enginePy.includes('jitter_sec = random.uniform(0.08, 0.38)'));
   assert.ok(enginePy.includes('await self._sleep_cancelable(jitter_sec)'));
 
-  // 3. Direct segmented scroll + parallel beacon Early Exit + fast 11s goto timeout
-  assert.ok(enginePy.includes('timeout=11000'));
+  // 3. Direct segmented scroll + parallel beacon Early Exit + fast 8.5s goto timeout
+  assert.ok(enginePy.includes('timeout=8500'));
   assert.ok(enginePy.includes('beacon_event = asyncio.Event()'));
   assert.ok(enginePy.includes('if (core_hits >= 1 and beacon_hits >= 2) or core_hits >= 2:'));
   assert.ok(enginePy.includes('beacon_event.set()'));
@@ -2152,8 +2166,8 @@ test('P0 anti-IP-burn & Windows Chromium crash self-healing: browser closed neve
   assert.ok(!mainPy.includes('scroll_task.cancel()'), 'Must NEVER cancel an active Playwright page.evaluate task');
   assert.ok(!mainPy.includes('asyncio.wait_for(cur_b.new_context('), 'Must NEVER wrap active Playwright new_context in asyncio.wait_for');
   assert.ok(!mainPy.includes('asyncio.wait_for(\n                        page.goto('), 'Must NEVER wrap active Playwright page.goto in asyncio.wait_for');
-  assert.ok(mainPy.includes('page.set_default_timeout(10000)'));
-  assert.ok(mainPy.includes('page.set_default_navigation_timeout(12000)'));
+  assert.ok(mainPy.includes('page.set_default_timeout(8500)'));
+  assert.ok(mainPy.includes('page.set_default_navigation_timeout(9000)'));
   assert.ok(mainPy.includes('"context_create_sem": asyncio.Semaphore(3)'));
   assert.ok(mainPy.includes('browser_state["force_relaunch"] = True'));
   assert.ok(mainPy.includes('global_browser_slots = min(safe_slots, 16) if os.name == "nt" else safe_slots'));
@@ -2204,8 +2218,8 @@ test('10GB Traffic Plan 85% bandwidth optimization & 17,000-IP over-extraction c
   assert.ok(mainPy.includes('ProxyPool.record_read_completion()'));
 
   // 4. Hourly IP extraction hard circuit breaker + live tabular ledger + reset API
-  assert.ok(proxyPy.includes('DEFAULT_MAX_HOURLY_EXTRACTED_IPS = 1800'));
-  assert.ok(proxyPy.includes('def get_ledger_snapshot(cls, max_hourly_limit: int = 1800) -> Dict:'));
+  assert.ok(proxyPy.includes('DEFAULT_MAX_HOURLY_EXTRACTED_IPS = 6000'));
+  assert.ok(proxyPy.includes('def get_ledger_snapshot(cls, max_hourly_limit: int = 6000) -> Dict:'));
   assert.ok(proxyPy.includes('def reset_hourly_budget_breaker(cls) -> None:'));
   assert.ok(guiPy.includes('"/api/proxy/reset_budget"'));
   assert.ok(guiPy.includes('id="proxyLedgerStrip"'));
@@ -2692,6 +2706,278 @@ test('v6.4 Enterprise VIP quota, smooth natural pacing, scheduled launch, Telegr
     });
   }
 });
+
+test('VIP illustrated web guide builder generates escaped standalone HTML with all 12 annotation pins and valid inline JS', () => {
+  assert.equal(GUIDE_STEP1_ANNOTATIONS.length, 6);
+  assert.equal(GUIDE_STEP2_ANNOTATIONS.length, 6);
+
+  const html = buildStandaloneVipGuideHtml({
+    brandTitle: '东财声量 · <独享中枢>',
+    badgeLabel: '机构独享席位',
+    accessUrl: 'https://vip.zjacai.com',
+    quotaSummary: '16核32G · 16线程 × 12篇',
+    image1Src: 'data:image/png;base64,AAA',
+    image2Src: 'data:image/png;base64,BBB',
+  });
+
+  assert.ok(html.startsWith('<!doctype html>'));
+  assert.ok(html.includes('东财声量 · &lt;独享中枢&gt;'));
+  assert.ok(html.includes('https://vip.zjacai.com'));
+  assert.ok(html.includes('data:image/png;base64,AAA'));
+  assert.ok(html.includes('data:image/png;base64,BBB'));
+  assert.ok(html.includes('data-id="s1-1"'));
+  assert.ok(html.includes('data-id="s2-6"'));
+  assert.ok(!html.includes('月卡'));
+
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, 'standalone guide HTML must include interactive script');
+  assert.doesNotThrow(() => {
+    new vm.Script(scriptMatch[1]);
+  });
+});
+
+test('v6.5 3-minute per-IP cost optimization: Paid-IP-First bin-packing, billed_ips ledger, 145s TTL option, and versioned CDN JS cache with strict Redline 3 exclusions', () => {
+  const customSettings = {
+    ...INITIAL_ENGINE_SETTINGS,
+    proxy_ttl_seconds: 145,
+  };
+  const files = generateRepairedPythonFiles(INITIAL_ACCOUNTS, INITIAL_TASK_CONFIG, customSettings);
+  const proxyPy = files['proxy_pool.py'];
+  const mainPy = files['main_engine.py'];
+  const guiPy = files['gui_app.py'];
+  const cfg = JSON.parse(files['config.json']);
+
+  assert.equal(cfg.settings.proxy_ttl_seconds, 145);
+
+  // 1. ProxyPool Paid-IP-First bin-packing, billed_ips accounting, zero-waste sequential preflight, 51daili ExpireTime, and typing.Set import
+  assert.ok(/from typing import [^\n]*\bSet\b/.test(proxyPy), 'proxy_pool.py must import Set from typing');
+  assert.ok(proxyPy.includes('_SHARED_GLOBAL_HITS: Dict[str, int] = {}'));
+  assert.ok(proxyPy.includes('_LEDGER_BILLED_IPS: int = 0'));
+  assert.ok(proxyPy.includes('def _parse_expire_ts('));
+  assert.ok(proxyPy.includes('def _is_node_alive('));
+  assert.ok(proxyPy.includes('item.get("ExpireTime")'));
+  assert.ok(proxyPy.includes('def _absorb_paid_shared_nodes_locked('));
+  assert.ok(proxyPy.includes('def _select_optimal_node_locked('));
+  assert.ok(proxyPy.includes('"billed_ips": billed'));
+  assert.ok(proxyPy.includes('"billed_reuse_ratio": billed_reuse_ratio'));
+  assert.ok(proxyPy.includes('"untouched_ips": max(0, extracted - billed)'));
+  assert.ok(proxyPy.includes('for cand_node in sample:'));
+
+  // 2. StaticAssetLRUCache allows versioned static CDN scripts while strictly forbidding dynamic/beacon/business URLs
+  assert.ok(mainPy.includes('from urllib.parse import parse_qsl, urlparse'));
+  assert.ok(mainPy.includes('SAFE_SCRIPT_QUERY_KEYS'));
+  assert.ok(mainPy.includes('FORBIDDEN_QUERY_TOKENS'));
+  assert.ok(mainPy.includes('def _is_safe_static_query(cls, query: str) -> bool:'));
+  assert.ok(mainPy.includes('"cfhstatic."'));
+  assert.ok(mainPy.includes('"emres."'));
+  assert.ok(mainPy.includes('max_entries=384'));
+
+  // 3. GUI exposes 145s 3-minute deep-reuse option, 51daili getapi2 recognition, and billed IP metrics with zero JS syntax errors
+  assert.ok(guiPy.includes('<option value="145">145秒 (3分钟深度榨干·最省IP)</option>'));
+  assert.ok(guiPy.includes('getapi2|51daili'));
+  assert.ok(guiPy.includes('lg.billed_ips'));
+  assert.ok(guiPy.includes('实扣复用'));
+
+  const scriptMatches = [...guiPy.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+  assert.ok(scriptMatches.length >= 2);
+  for (const m of scriptMatches) {
+    assert.doesNotThrow(() => new vm.Script(m[1]));
+  }
+});
+
+test('v6.6 tenant optimization: concurrent read+like+comment execution, like random interval, drift-proof scheduled launch, and proxy breaker auto-heal', () => {
+  // 1. TypeScript concurrent round-robin in pickNextPendingModeInJob (click + like + comment run together)
+  const comboTask = {
+    ...INITIAL_TASK_CONFIG,
+    target_clicks: 5,
+    target_likes: 3,
+    target_comments: 2,
+    like_interval_max: 30,
+    like_interval_unit: 'seconds' as const,
+  };
+  const job = createMultiTaskJob(comboTask, ['click', 'like', 'comment'], 1, 1000, true);
+  assert.equal(job.like_interval_max, 30);
+  assert.equal(job.like_interval_unit, 'seconds');
+  assert.equal(pickNextPendingModeInJob(job, 0), 'click');
+  assert.equal(pickNextPendingModeInJob(job, 1), 'like');
+  assert.equal(pickNextPendingModeInJob(job, 2), 'comment');
+
+  // 2. TypeScript scheduled timestamp safety (UTC epoch priority + malformed fail-safe)
+  const nowMs = Date.now();
+  const oneHourFutureTs = Math.round((nowMs + 3600_000) / 1000);
+  const pastTs = Math.round((nowMs - 60_000) / 1000);
+  assert.equal(isScheduledJobDue('2020-01-01T00:00', nowMs, oneHourFutureTs), false);
+  assert.equal(isScheduledJobDue('2099-01-01T00:00', nowMs, pastTs), true);
+  assert.equal(isScheduledJobDue('invalid-datetime-str', nowMs), false);
+  assert.equal(isScheduledJobDue('', nowMs), true);
+
+  // 3. Exported Python main_engine.py, proxy_pool.py & gui_app.py parity checks
+  const files = generateRepairedPythonFiles(INITIAL_ACCOUNTS, comboTask, INITIAL_ENGINE_SETTINGS);
+  const mainPy = files['main_engine.py'];
+  const proxyPy = files['proxy_pool.py'];
+  const guiPy = files['gui_app.py'];
+  const cfg = JSON.parse(files['config.json']);
+
+  assert.equal(cfg.task.like_interval_max, 30);
+  assert.equal(cfg.task.like_interval_unit, 'seconds');
+
+  const runIdx = mainPy.indexOf('async def run(');
+  const runBody = mainPy.slice(runIdx, mainPy.indexOf('def print_summary(', runIdx));
+  assert.ok(runBody.includes('coros.append(self._run_standalone_clicks())'));
+  assert.ok(runBody.includes('coros.append(self._run_standalone_likes())'));
+  assert.ok(runBody.includes('coros.append(self._run_standalone_comments())'));
+  assert.ok(runBody.includes('await asyncio.gather(*coros)'));
+  assert.ok(!runBody.includes('post_click_coros'), 'click/like/comment must run concurrently, not sequentially');
+  assert.ok(mainPy.includes('like_interval_max = max(0.0, float(task_cfg.get("like_interval_max", 0) or 0))'));
+  assert.ok(mainPy.includes('skip_initial_delay: bool = False'));
+  assert.ok(mainPy.includes('点赞子任务启动 · 随机间隔模式'));
+
+  assert.ok(proxyPy.includes('滑动1小时窗口自然回落或管理员调高/关闭上限后'));
+
+  assert.ok(guiPy.includes('id="likeIntervalMaxInput"'));
+  assert.ok(guiPy.includes('id="likeIntervalUnitSelect"'));
+  assert.ok(guiPy.includes('id="btnInlineResetBreaker"'));
+  assert.ok(guiPy.includes('function _parseGuiLocalDtMs('));
+  assert.ok(guiPy.includes('scheduled_delay_seconds'));
+  assert.ok(guiPy.includes('scheduled_start_ts'));
+  assert.ok(guiPy.includes('def _parse_scheduled_start_ts('));
+  assert.ok(guiPy.includes('skipped_scheduled'));
+  assert.ok(guiPy.includes('hasScheduledPending'));
+
+  const scriptMatches = [...guiPy.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+  assert.ok(scriptMatches.length >= 2);
+  for (const m of scriptMatches) {
+    assert.doesNotThrow(() => new vm.Script(m[1]));
+  }
+});
+
+test('v6.7 billingEngine pure calculations: unit price conversion, proportional IP allocation, multi-day summary, and BOM CSV', () => {
+  assert.equal(unitPricePerIpToPer1k(DEFAULT_PROXY_IP_UNIT_PRICE_RMB), 1.09);
+  assert.equal(unitPricePer1kToPerIp(1.09), 0.00109);
+  assert.equal(calculateProxyCostRmb(20183, 0.001091), 22.02);
+
+  // Proportional allocation across concurrent tenants
+  const alloc = allocateBilledIpsAcrossTenants(100, {
+    vip_a: { reads: 750, likes: 0, comments: 0 },
+    vip_b: { reads: 250, likes: 0, comments: 0 },
+  });
+  assert.equal(alloc.vip_a, 75);
+  assert.equal(alloc.vip_b, 25);
+
+  const tenants = createInitialTenants('2026-12-17');
+  const report = buildBillingSummaryReport({
+    todayIso: '2026-12-17',
+    daysWindow: 30,
+    unitPricePerIpRmb: 0.001091,
+    tenants,
+    dailyTenantRows: [
+      { day: '2026-12-17', tenant: 'vip_a', jobs_completed: 20, reads: 20000, likes: 200, comments: 200, proxy_hits: 20400, est_billed_ips: 6000 },
+      { day: '2026-12-17', tenant: 'admin', jobs_completed: 10, reads: 10000, likes: 100, comments: 100, proxy_hits: 10200, est_billed_ips: 4000 },
+      { day: '2026-12-16', tenant: 'vip_a', jobs_completed: 10, reads: 10000, likes: 100, comments: 100, proxy_hits: 10200, est_billed_ips: 3000 },
+    ],
+    dailyProxyRows: [
+      { day: '2026-12-17', api_calls: 400, extracted_ips: 10000, billed_ips: 10000, assigned_hits: 45000, hard_evicts: 12 },
+      { day: '2026-12-16', api_calls: 120, extracted_ips: 3000, billed_ips: 3000, assigned_hits: 13500, hard_evicts: 4 },
+    ],
+  });
+  assert.equal(report.today.billed_ips, 10000);
+  assert.equal(report.today.cost_rmb, 10.91);
+  assert.equal(report.today.reuse_ratio, 4.5);
+  assert.equal(report.period_total.active_days, 2);
+  assert.equal(report.period_total.billed_ips, 13000);
+  assert.equal(report.by_tenant[0].tenant, 'vip_a');
+  assert.equal(report.by_tenant[0].est_billed_ips, 9000);
+
+  const csv = buildBillingCsv(report);
+  assert.ok(csv.startsWith('\uFEFF报表类型,日期/租户'));
+  assert.ok(csv.includes('vip_a'));
+  assert.ok(csv.includes('2026-12-17'));
+});
+
+test('v6.7 exported Python: global dead-proxy blacklist, 8.5s fast goto timeout, slow-node demotion, and persistent SQLite daily/tenant billing', () => {
+  const files = generateRepairedPythonFiles(INITIAL_ACCOUNTS, INITIAL_TASK_CONFIG, INITIAL_ENGINE_SETTINGS);
+  const mainPy = files['main_engine.py'];
+  const proxyPy = files['proxy_pool.py'];
+  const guiPy = files['gui_app.py'];
+  const cfg = JSON.parse(files['config.json']);
+
+  assert.equal(cfg.settings.proxy_ip_unit_price_rmb, 0.001091);
+
+  // Fast timeout & slow proxy reporting in main_engine.py
+  assert.ok(mainPy.includes('timeout=8500'));
+  assert.ok(mainPy.includes('report_slow_proxy(proxy_str, goto_ms)'));
+
+  // Global dead blacklist & slow-node demotion in proxy_pool.py
+  assert.ok(proxyPy.includes('DEAD_NODE_BAN_SECONDS = 240.0'));
+  assert.ok(proxyPy.includes('_GLOBAL_DEAD_NODES: Dict[str, float] = {}'));
+  assert.ok(proxyPy.includes('_SHARED_SLOW_STRIKES: Dict[str, int] = {}'));
+  assert.ok(proxyPy.includes('def _is_node_dead_blacklisted('));
+  assert.ok(proxyPy.includes('def report_slow_proxy('));
+  assert.ok(proxyPy.includes('"dead_blacklisted": len(cls._GLOBAL_DEAD_NODES)'));
+
+  // Persistent daily & per-tenant billing tables, APIs, and admin modal in gui_app.py
+  assert.ok(guiPy.includes('CREATE TABLE IF NOT EXISTS billing_daily_tenant'));
+  assert.ok(guiPy.includes('CREATE TABLE IF NOT EXISTS billing_daily_proxy'));
+  assert.ok(guiPy.includes('def _flush_billing_ledger_to_db('));
+  assert.ok(guiPy.includes('def _build_billing_summary('));
+  assert.ok(guiPy.includes('/api/billing/summary'));
+  assert.ok(guiPy.includes('/api/billing/price'));
+  assert.ok(guiPy.includes('/api/billing/export_csv'));
+  assert.ok(guiPy.includes('id="billingModal"'));
+  assert.ok(guiPy.includes('id="btnBillingModal"'));
+  assert.ok(guiPy.includes('async def _billing_flush_watchdog('));
+
+  // Verify buildUpgradePatchZip STILL excludes jobs_state.db and protected user assets (parse ZIP local headers)
+  const patchBytes = buildUpgradePatchZip(files);
+  const view = new DataView(patchBytes.buffer, patchBytes.byteOffset, patchBytes.byteLength);
+  const zipEntryNames: string[] = [];
+  for (let i = 0; i <= patchBytes.length - 46; i++) {
+    if (view.getUint32(i, true) === 0x02014b50) {
+      const nameLen = view.getUint16(i + 28, true);
+      const name = Buffer.from(patchBytes.subarray(i + 46, i + 46 + nameLen)).toString('utf8');
+      zipEntryNames.push(name);
+    }
+  }
+  assert.ok(zipEntryNames.includes('gui_app.py'));
+  assert.ok(zipEntryNames.includes('proxy_pool.py'));
+  assert.ok(zipEntryNames.includes('main_engine.py'));
+  assert.ok(!zipEntryNames.some((n) => n === 'config.json' || n === 'config.backup.json' || n === 'saas_tenants.json' || n.startsWith('jobs_state.db') || n.startsWith('tenants/') || n.includes('_accounts.csv')));
+
+  // Inline JS syntax must remain 100% valid
+  const scriptMatches = [...guiPy.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+  assert.ok(scriptMatches.length >= 2);
+  for (const m of scriptMatches) {
+    assert.doesNotThrow(() => new vm.Script(m[1]));
+  }
+});
+
+test('v6.8 anti-false-auto-stop: decouples hourly cap auto-wait from balance exhaustion, narrows transient keywords, raises 407 threshold to 12, and reports exact stop_reason', () => {
+  const files = generateRepairedPythonFiles(INITIAL_ACCOUNTS, INITIAL_TASK_CONFIG, INITIAL_ENGINE_SETTINGS);
+  const cfg = JSON.parse(files['config.json']);
+  assert.equal(cfg.settings.max_hourly_proxy_ips, 6000);
+
+  const mainPy = files['main_engine.py'];
+  const proxyPy = files['proxy_pool.py'];
+  const guiPy = files['gui_app.py'];
+
+  // Hourly breaker decoupled from balance exhaustion + auto-wait without killing customer jobs
+  assert.ok(proxyPy.includes('def is_hourly_breaker_tripped(self):'));
+  assert.ok(proxyPy.includes('DEFAULT_MAX_HOURLY_EXTRACTED_IPS = 6000'));
+  assert.ok(proxyPy.includes('("余额不足", "积分不足", "欠费", "已过期", "套餐已过期", "套餐到期", "套餐已用完", "额度已用完", "套餐失效")'));
+  assert.ok(!proxyPy.includes('("余额", "欠费", "过期", "套餐")'), 'Bare 套餐 keyword must not falsely trip balance exhaustion on 51daili rate-limit');
+
+  // MainEngine auto-wait, parallel-safe 407 threshold (12), and honest stop_reason reporting
+  assert.ok(mainPy.includes('self.stop_reason: str = ""'));
+  assert.ok(mainPy.includes('async def _wait_if_hourly_breaker(self) -> bool:'));
+  assert.ok(mainPy.includes('if self._consecutive_407 >= 12 and not self.stop_requested:'));
+  assert.ok(mainPy.includes('if res_tag == "hourly_wait":'));
+  assert.ok(mainPy.includes('if res_tag == "proxy_wait":'));
+  assert.ok(mainPy.includes('🛑 任务已自动停止（原因：{self.stop_reason}）'));
+  assert.ok(guiPy.includes('eng.stop_reason = f"月卡到期或被停用（{reason}）"'));
+});
+
+
+
 
 
 

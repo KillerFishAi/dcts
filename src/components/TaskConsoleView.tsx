@@ -447,7 +447,7 @@ export const TaskConsoleView: React.FC<TaskConsoleViewProps> = ({
               系统与代理账号池设置
             </h2>
             <span className="text-xs font-mono tabular-nums text-zinc-400">
-              {isTunnelProxy ? '隧道代理' : `微批提取池`} · {autoAlloc.perPostConcurrency}线程/篇 · 硬熔断 {settings.max_hourly_proxy_ips ?? 1800} IP/h · 就绪号 {validCookieCount}/{accounts.length}
+              {isTunnelProxy ? '隧道代理' : `微批提取池`} · {autoAlloc.perPostConcurrency}线程/篇 · 硬熔断 {settings.max_hourly_proxy_ips ?? 6000} IP/h · 就绪号 {validCookieCount}/{accounts.length}
             </span>
           </div>
           <button
@@ -568,7 +568,8 @@ export const TaskConsoleView: React.FC<TaskConsoleViewProps> = ({
               }
               className="w-full px-3 py-2 text-xs font-medium bg-zinc-950 border border-white/15 rounded-xl text-zinc-100 focus:outline-none focus:border-blue-500"
             >
-              <option value="110">110秒 (3分钟套餐)</option>
+              <option value="145">145秒 (3分钟深度榨干·最省IP)</option>
+              <option value="110">110秒 (3分钟稳妥档)</option>
               <option value="75">75秒 (2分钟套餐)</option>
               <option value="35">35秒 (1分钟套餐)</option>
             </select>
@@ -611,23 +612,23 @@ export const TaskConsoleView: React.FC<TaskConsoleViewProps> = ({
               type="number"
               min={0}
               max={50000}
-              value={settings.max_hourly_proxy_ips ?? 1800}
+              value={settings.max_hourly_proxy_ips ?? 6000}
               onChange={(e) => {
                 const raw = e.target.value.trim();
-                const val = raw === '' ? 1800 : Math.max(0, Math.min(50000, Math.trunc(Number(raw) || 0)));
+                const val = raw === '' ? 6000 : Math.max(0, Math.min(50000, Math.trunc(Number(raw) || 0)));
                 setSettings((prev) => ({ ...prev, max_hourly_proxy_ips: val }));
               }}
               className="w-20 px-2.5 py-1.5 text-right text-xs font-mono tabular-nums bg-zinc-950 border border-white/15 rounded-lg text-zinc-100 focus:outline-none focus:border-emerald-500"
             />
             <span className="text-[11px] font-mono tabular-nums text-zinc-400 whitespace-nowrap shrink-0">IP/h</span>
             <div className="flex items-center gap-1 shrink-0">
-              {[800, 1800, 5000].map((capVal) => (
+              {[1800, 6000, 10000].map((capVal) => (
                 <button
                   key={capVal}
                   type="button"
                   onClick={() => setSettings((prev) => ({ ...prev, max_hourly_proxy_ips: capVal }))}
                   className={`px-2 py-1 text-[11px] font-mono tabular-nums rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    (settings.max_hourly_proxy_ips ?? 1800) === capVal
+                    (settings.max_hourly_proxy_ips ?? 6000) === capVal
                       ? 'bg-emerald-600 text-white'
                       : 'bg-zinc-900 text-zinc-400 hover:text-white border border-white/10'
                   }`}
@@ -1146,6 +1147,57 @@ export const TaskConsoleView: React.FC<TaskConsoleViewProps> = ({
                 />
               </div>
 
+              <div className="p-2 rounded-xl bg-zinc-900/90 border border-white/10 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="like-threshold-input" className="text-xs text-zinc-300 whitespace-nowrap">
+                    随机间隔 ≤
+                  </label>
+                  <div className="flex items-center gap-1">
+                    <input
+                      id="like-threshold-input"
+                      type="number"
+                      min={0}
+                      max={1440}
+                      step="1"
+                      value={task.like_interval_max ?? 0}
+                      onChange={(e) => {
+                        const next = Math.max(0, Math.min(1440, Number(e.target.value) || 0));
+                        setTask((p) => ({ ...p, like_interval_max: next }));
+                      }}
+                      className="w-14 px-2 py-0.5 text-right text-xs font-mono font-bold tabular-nums bg-zinc-950 border border-white/15 rounded-lg text-white focus:outline-none focus:border-emerald-500"
+                    />
+                    <div className="flex bg-zinc-950 p-0.5 rounded-lg border border-white/10">
+                      <button
+                        type="button"
+                        onClick={() => setTask((p) => ({ ...p, like_interval_unit: 'seconds' }))}
+                        className={`px-2 py-0.5 text-[11px] rounded-md cursor-pointer ${
+                          (task.like_interval_unit || 'seconds') === 'seconds'
+                            ? 'bg-emerald-600 text-white font-semibold'
+                            : 'text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        秒
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTask((p) => ({ ...p, like_interval_unit: 'minutes' }))}
+                        className={`px-2 py-0.5 text-[11px] rounded-md cursor-pointer ${
+                          task.like_interval_unit === 'minutes'
+                            ? 'bg-emerald-600 text-white font-semibold'
+                            : 'text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        分
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <p className="text-[10px] text-zinc-500 font-mono">
+                  {(task.like_interval_max ?? 0) === 0
+                    ? '0 = 极速并发不间隔（与阅读/评论同步运行）'
+                    : `每次点赞纯随机 ≤ ${task.like_interval_max}${task.like_interval_unit === 'minutes' ? '分' : '秒'}（与阅读/评论并发）`}
+                </p>
+              </div>
             </div>
           </div>
 

@@ -52,6 +52,8 @@ export interface TaskConfig {
   target_clicks: number;
   target_likes: number;
   target_comments: number;
+  like_interval_max?: number;
+  like_interval_unit?: CommentIntervalUnit;
   comment_interval_max?: number;
   comment_interval_unit?: CommentIntervalUnit;
   comments: string[];
@@ -59,6 +61,7 @@ export interface TaskConfig {
   pacing_mode?: TaskPacingMode;
   pacing_duration_minutes?: number;
   scheduled_start_at?: string;
+  scheduled_start_ts?: number;
 }
 
 export interface EngineSettings {
@@ -88,6 +91,7 @@ export interface EngineSettings {
   proxy_user?: string;
   proxy_pass?: string;
   max_hourly_proxy_ips?: number;
+  proxy_ip_unit_price_rmb?: number;
   captcha_api_provider?: 'local_ocr' | 'jfbym' | 'chaojiying';
   captcha_api_token?: string;
   auto_rename_default_nickname?: boolean;
@@ -1316,6 +1320,8 @@ export function sanitizeAndAuditConfigJson(
         target_clicks: taskOverride.target_clicks,
         target_likes: taskOverride.target_likes,
         target_comments: taskOverride.target_comments,
+        like_interval_max: taskOverride.like_interval_max ?? parsed.task?.like_interval_max ?? 0,
+        like_interval_unit: taskOverride.like_interval_unit || parsed.task?.like_interval_unit || 'seconds',
         comment_interval_max: taskOverride.comment_interval_max ?? parsed.task?.comment_interval_max ?? 3,
         comment_interval_unit: taskOverride.comment_interval_unit || parsed.task?.comment_interval_unit || 'minutes',
         enable_spintax_dedup: taskOverride.enable_spintax_dedup,
@@ -1387,6 +1393,12 @@ export function sanitizeAndAuditConfigJson(
         rawTask.solo_task_mode === 'like' ||
         rawTask.solo_task_mode === 'comment'
           ? { solo_task_mode: rawTask.solo_task_mode }
+          : {}),
+        ...(typeof rawTask.like_interval_max === 'number' && rawTask.like_interval_max >= 0
+          ? { like_interval_max: rawTask.like_interval_max }
+          : {}),
+        ...(rawTask.like_interval_unit === 'seconds' || rawTask.like_interval_unit === 'minutes'
+          ? { like_interval_unit: rawTask.like_interval_unit }
           : {}),
         ...(typeof rawTask.comment_interval_max === 'number' && rawTask.comment_interval_max > 0
           ? { comment_interval_max: rawTask.comment_interval_max }
@@ -1473,6 +1485,8 @@ export interface MultiTaskJob {
   completed_comments: number;
   observed_read_start: number;
   observed_read_current: number;
+  like_interval_max: number;
+  like_interval_unit: CommentIntervalUnit;
   comment_interval_max: number;
   comment_interval_unit: CommentIntervalUnit;
   comments: string[];
@@ -1480,6 +1494,7 @@ export interface MultiTaskJob {
   pacing_mode?: TaskPacingMode;
   pacing_duration_minutes?: number;
   scheduled_start_at?: string;
+  scheduled_start_ts?: number;
   telegram_notified?: boolean;
   status: MultiTaskStatus;
   created_at: string;
@@ -1539,15 +1554,15 @@ export function pickNextPendingModeInJob(
   tickSeq: number = 0
 ): SoloTaskMode | null {
   const activeModes = normalizeTaskModes(job.modes);
-  const pending = activeModes.filter((mode) => {
+  const pendingModes = activeModes.filter((mode) => {
     if (mode === 'click') return job.completed_clicks < Math.max(1, job.target_clicks);
     if (mode === 'like') return job.completed_likes < Math.max(1, job.target_likes);
     if (mode === 'comment') return job.completed_comments < Math.max(1, job.target_comments);
     return false;
   });
-  if (pending.length === 0) return null;
-  const idx = Math.abs(Math.trunc(tickSeq)) % pending.length;
-  return pending[idx];
+  if (pendingModes.length === 0) return null;
+  const idx = Math.abs(Math.trunc(tickSeq)) % pendingModes.length;
+  return pendingModes[idx];
 }
 
 export function createMultiTaskJob(
@@ -1586,6 +1601,8 @@ export function createMultiTaskJob(
     completed_comments: 0,
     observed_read_start: initialReadCount,
     observed_read_current: initialReadCount,
+    like_interval_max: Math.max(0, Number(task.like_interval_max) || 0),
+    like_interval_unit: task.like_interval_unit === 'minutes' ? 'minutes' : 'seconds',
     comment_interval_max: Math.max(1, Number(task.comment_interval_max) || 3),
     comment_interval_unit: task.comment_interval_unit || 'minutes',
     comments: task.comments.length > 0 ? [...task.comments] : ['非常有价值的分析，持续关注！'],
@@ -1593,13 +1610,17 @@ export function createMultiTaskJob(
     pacing_mode: task.pacing_mode === 'smooth' ? 'smooth' : 'fast',
     pacing_duration_minutes: Math.max(5, Number(task.pacing_duration_minutes) || 60),
     scheduled_start_at: (task.scheduled_start_at || '').trim(),
+    scheduled_start_ts:
+      typeof task.scheduled_start_ts === 'number' && Number.isFinite(task.scheduled_start_ts) && task.scheduled_start_ts > 0
+        ? task.scheduled_start_ts
+        : undefined,
     telegram_notified: false,
     status: autoStart ? 'running' : 'queued',
     created_at: nowStr,
     last_update_note: autoStart
       ? task.pacing_mode === 'smooth'
-        ? `已开启匀速自然投放（${Math.max(5, Number(task.pacing_duration_minutes) || 60)} 分钟曲线），正在平稳执行`
-        : '已加入多任务并发调度队列，正在分配高频轮换 IP 执行'
+        ? `已开启匀速自然投放（${Math.max(5, Number(task.pacing_duration_minutes) || 60)} 分钟曲线），阅读/点赞/评论同步推进`
+        : '已加入多任务并发调度队列，阅读/点赞/评论同步并发执行'
       : '已添加至待启动列表，等待统一点击「开始」执行',
   };
 }

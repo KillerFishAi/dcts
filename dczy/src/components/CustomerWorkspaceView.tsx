@@ -24,6 +24,7 @@ import {
   Send,
   CalendarClock,
   Waves,
+  BookOpen,
 } from 'lucide-react';
 import {
   AccountItem,
@@ -55,6 +56,7 @@ import {
   getTenantEffectiveStatus,
   isEnterpriseVipTenant,
   isScheduledJobDue,
+  parseScheduledStartMs,
   pickTenantPresetComments,
   predictTenantJobOutcome,
 } from '../engine/tenantEngine';
@@ -98,6 +100,7 @@ interface CustomerWorkspaceViewProps {
   logs: ExecutionLogEntry[];
   perfBuckets: PerformanceBucket[];
   shareAdminAccountPool?: boolean;
+  onOpenVipGuide?: () => void;
   onExitPreview: () => void;
 }
 
@@ -128,6 +131,7 @@ export const CustomerWorkspaceView: React.FC<CustomerWorkspaceViewProps> = ({
   logs,
   perfBuckets,
   shareAdminAccountPool = false,
+  onOpenVipGuide,
   onExitPreview,
 }) => {
   const [toast, setToast] = useState<{ type: 'ok' | 'warn'; text: string } | null>(null);
@@ -268,11 +272,13 @@ export const CustomerWorkspaceView: React.FC<CustomerWorkspaceViewProps> = ({
   );
   const effectiveDisplayConcurrency =
     pacingMode === 'smooth' ? pacingPlan.recommendedConcurrency : autoAlloc.perPostConcurrency;
+  const hasScheduleInput = Boolean((task.scheduled_start_at || '').trim() || (task.scheduled_start_ts && task.scheduled_start_ts > 0));
   const hasFutureSchedule = Boolean(
-    task.scheduled_start_at && !isScheduledJobDue(task.scheduled_start_at)
+    hasScheduleInput && !isScheduledJobDue(task.scheduled_start_at, Date.now(), task.scheduled_start_ts)
   );
+  const hasExpiredSchedule = Boolean(hasScheduleInput && !hasFutureSchedule);
   const scheduledStartPreview = hasFutureSchedule
-    ? formatScheduledStartLabel(task.scheduled_start_at)
+    ? formatScheduledStartLabel(task.scheduled_start_at, Date.now(), task.scheduled_start_ts)
     : '';
 
   const prediction = predictTenantJobOutcome({
@@ -428,6 +434,10 @@ export const CustomerWorkspaceView: React.FC<CustomerWorkspaceViewProps> = ({
   };
 
   const handleRunNow = () => {
+    if (hasExpiredSchedule) {
+      pushToast('⚠️ 预约时间早于或过于接近当前时间，请重选未来时间或点「立即」后再开跑', 'warn');
+      return;
+    }
     const canSubmitScheduled = hasFutureSchedule && prediction.canQueue;
     if (!canSubmitScheduled && !prediction.canStartNow && !(runningCount >= tenant.maxActiveTasks && prediction.canQueue)) {
       pushToast(prediction.headline, 'warn');
@@ -525,7 +535,7 @@ export const CustomerWorkspaceView: React.FC<CustomerWorkspaceViewProps> = ({
 
   const applyScheduleQuickPreset = (preset: 'now' | 'plus30' | 'plus60' | 'tomorrow0915') => {
     if (preset === 'now') {
-      setTask((prev) => ({ ...prev, scheduled_start_at: '' }));
+      setTask((prev) => ({ ...prev, scheduled_start_at: '', scheduled_start_ts: undefined }));
       return;
     }
     const d = new Date();
@@ -537,7 +547,11 @@ export const CustomerWorkspaceView: React.FC<CustomerWorkspaceViewProps> = ({
       d.setDate(d.getDate() + 1);
       d.setHours(9, 15, 0, 0);
     }
-    setTask((prev) => ({ ...prev, scheduled_start_at: toLocalDatetimeInputValue(d) }));
+    setTask((prev) => ({
+      ...prev,
+      scheduled_start_at: toLocalDatetimeInputValue(d),
+      scheduled_start_ts: Math.round(d.getTime() / 1000),
+    }));
   };
 
   const handleCloneJobToComposer = (job: MultiTaskJob) => {
@@ -549,6 +563,8 @@ export const CustomerWorkspaceView: React.FC<CustomerWorkspaceViewProps> = ({
       target_clicks: job.target_clicks,
       target_likes: job.target_likes,
       target_comments: job.target_comments,
+      like_interval_max: job.like_interval_max ?? 0,
+      like_interval_unit: job.like_interval_unit || 'seconds',
       comment_interval_max: job.comment_interval_max,
       comment_interval_unit: job.comment_interval_unit,
       comments: [...job.comments],
@@ -560,23 +576,36 @@ export const CustomerWorkspaceView: React.FC<CustomerWorkspaceViewProps> = ({
     if (inp) {
       inp.focus();
     }
-    pushToast(`已复用「${job.title}」的套餐、投放节奏与评论参数，粘贴新链接即可一键开跑`);
+    pushToast(`已复用「${job.title}」的套餐、投放节奏、点赞间隔与评论参数，粘贴新链接即可一键开跑`);
   };
 
   const handleStartAll = () => {
     if (queuedCount === 0) return;
+    const nowMs = Date.now();
+    const dueQueuedCount = multiJobs.filter(
+      (j) => j.status === 'queued' && isScheduledJobDue(j.scheduled_start_at, nowMs, j.scheduled_start_ts)
+    ).length;
+    const futureSchedCount = queuedCount - dueQueuedCount;
+    if (dueQueuedCount === 0 && futureSchedCount > 0) {
+      pushToast(
+        `⏰ 当前 ${futureSchedCount} 篇待跑任务均为未到点的定时预约任务，已保护跳过（如需提前启动请点单篇右侧「开始」）`,
+        'warn'
+      );
+      return;
+    }
     const freeSlots = Math.max(0, tenant.maxActiveTasks - runningCount);
     if (freeSlots <= 0) {
       pushToast(`当前 ${runningCount}/${tenant.maxActiveTasks} 槽位满载运行中，待跑文章将在前序完结后自动接力`, 'warn');
       return;
     }
     onControlMultiJob('', 'start_all_pending');
-    const startedNow = Math.min(queuedCount, freeSlots);
-    const leftInRelay = Math.max(0, queuedCount - startedNow);
+    const startedNow = Math.min(dueQueuedCount, freeSlots);
+    const leftInRelay = Math.max(0, dueQueuedCount - startedNow);
+    const schedNote = futureSchedCount > 0 ? `（保留 ${futureSchedCount} 篇未到点定时任务）` : '';
     pushToast(
       leftInRelay > 0
-        ? `已启动 ${startedNow} 篇，剩余 ${leftInRelay} 篇将在空出槽位后自动接力`
-        : `已启动全部 ${startedNow} 篇待跑文章`
+        ? `已启动 ${startedNow} 篇，剩余 ${leftInRelay} 篇将在空出槽位后自动接力${schedNote}`
+        : `已启动 ${startedNow} 篇待跑文章${schedNote}`
     );
   };
 
@@ -1119,6 +1148,17 @@ export const CustomerWorkspaceView: React.FC<CustomerWorkspaceViewProps> = ({
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" aria-label="已启用推送" />
             )}
           </button>
+          {onOpenVipGuide && (
+            <button
+              type="button"
+              id="cust-guide-btn"
+              onClick={onOpenVipGuide}
+              className="px-3 py-2 rounded-xl text-xs font-medium bg-[#1A1510] hover:bg-[#251E15] text-[#F5C77E] border border-[#F5C77E]/30 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <BookOpen className="w-3.5 h-3.5 text-[#F5C77E]" />
+              使用手册
+            </button>
+          )}
           <button
             type="button"
             id="cust-change-pwd-btn"
@@ -1464,6 +1504,85 @@ export const CustomerWorkspaceView: React.FC<CustomerWorkspaceViewProps> = ({
                       </button>
                     ))}
                   </div>
+                  <div
+                    id="cust-like-interval-row"
+                    className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#0A0708] border border-emerald-500/20 text-[11px]"
+                  >
+                    <span className="text-zinc-400">
+                      点赞随机间隔 ≤
+                      {(task.like_interval_max ?? 0) === 0 && (
+                        <span className="ml-1 text-zinc-500">(0=极速不间隔)</span>
+                      )}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        id="cust-like-interval-input"
+                        type="number"
+                        aria-label="点赞随机间隔上限"
+                        min={0}
+                        max={1440}
+                        value={task.like_interval_max ?? 0}
+                        onChange={(e) =>
+                          setTask((p) => ({
+                            ...p,
+                            like_interval_max: Math.max(0, Math.min(1440, Number(e.target.value) || 0)),
+                          }))
+                        }
+                        className="w-14 px-2 py-0.5 text-right bg-[#140E10] border border-emerald-500/25 focus:border-emerald-400 focus:outline-none rounded-md text-white font-mono tabular-nums text-xs"
+                      />
+                      <div className="inline-flex bg-[#140E10] p-0.5 rounded-md border border-white/[0.08]">
+                        <button
+                          type="button"
+                          id="cust-like-unit-sec"
+                          onClick={() => setTask((p) => ({ ...p, like_interval_unit: 'seconds' }))}
+                          className={`px-1.5 py-0.5 rounded text-[10px] cursor-pointer ${
+                            (task.like_interval_unit || 'seconds') === 'seconds'
+                              ? 'bg-emerald-600 text-white font-semibold'
+                              : 'text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          秒
+                        </button>
+                        <button
+                          type="button"
+                          id="cust-like-unit-min"
+                          onClick={() => setTask((p) => ({ ...p, like_interval_unit: 'minutes' }))}
+                          className={`px-1.5 py-0.5 rounded text-[10px] cursor-pointer ${
+                            task.like_interval_unit === 'minutes'
+                              ? 'bg-emerald-600 text-white font-semibold'
+                              : 'text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          分
+                        </button>
+                      </div>
+                      {[
+                        { val: 0, unit: 'seconds' as const, label: '无' },
+                        { val: 30, unit: 'seconds' as const, label: '30秒' },
+                        { val: 2, unit: 'minutes' as const, label: '2分' },
+                      ].map((opt) => (
+                        <button
+                          key={opt.label}
+                          type="button"
+                          onClick={() =>
+                            setTask((p) => ({
+                              ...p,
+                              like_interval_max: opt.val,
+                              like_interval_unit: opt.unit,
+                            }))
+                          }
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-mono cursor-pointer border ${
+                            (task.like_interval_max ?? 0) === opt.val &&
+                            (opt.val === 0 || (task.like_interval_unit || 'seconds') === opt.unit)
+                              ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                              : 'bg-[#140E10] text-zinc-400 hover:text-white border-white/[0.06]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 </div>
               )}
 
@@ -1659,6 +1778,10 @@ export const CustomerWorkspaceView: React.FC<CustomerWorkspaceViewProps> = ({
                     <span className="text-[11px] font-mono text-[#F5C77E]">
                       ⏰ {scheduledStartPreview}
                     </span>
+                  ) : hasExpiredSchedule ? (
+                    <span className="text-[11px] font-mono text-amber-300">
+                      ⚠️ 时间早于当前，请重选
+                    </span>
                   ) : (
                     <span className="text-[11px] text-zinc-500">默认立即执行</span>
                   )}
@@ -1685,6 +1808,7 @@ export const CustomerWorkspaceView: React.FC<CustomerWorkspaceViewProps> = ({
                   </button>
                   <button
                     type="button"
+                    id="cust-sched-plus60"
                     onClick={() => applyScheduleQuickPreset('plus60')}
                     className="px-2 py-1 rounded-lg text-[11px] bg-[#140E10] text-zinc-300 hover:text-orange-100 border border-white/[0.06] cursor-pointer"
                   >
@@ -1702,9 +1826,15 @@ export const CustomerWorkspaceView: React.FC<CustomerWorkspaceViewProps> = ({
                     type="datetime-local"
                     aria-label="预约开跑时间"
                     value={task.scheduled_start_at || ''}
-                    onChange={(e) =>
-                      setTask((p) => ({ ...p, scheduled_start_at: e.target.value }))
-                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      const ms = parseScheduledStartMs(val);
+                      setTask((p) => ({
+                        ...p,
+                        scheduled_start_at: val,
+                        scheduled_start_ts: ms !== null ? Math.round(ms / 1000) : undefined,
+                      }));
+                    }}
                     className="ml-auto px-2 py-1 bg-[#140E10] border border-orange-500/20 focus:border-[#FF5A1A] focus:outline-none rounded-lg text-[11px] text-white font-mono"
                   />
                 </div>
@@ -1990,11 +2120,16 @@ export const CustomerWorkspaceView: React.FC<CustomerWorkspaceViewProps> = ({
                           匀速 {job.pacing_duration_minutes || 60}分
                         </span>
                       )}
+                      {job.modes.includes('like') && (job.like_interval_max ?? 0) > 0 && (
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-mono border border-emerald-500/30 bg-emerald-500/10 text-emerald-300">
+                          赞间隔≤{job.like_interval_max}{job.like_interval_unit === 'minutes' ? '分' : '秒'}
+                        </span>
+                      )}
                       {job.status === 'queued' &&
-                        job.scheduled_start_at &&
-                        !isScheduledJobDue(job.scheduled_start_at) && (
+                        (job.scheduled_start_at || job.scheduled_start_ts) &&
+                        !isScheduledJobDue(job.scheduled_start_at, Date.now(), job.scheduled_start_ts) && (
                           <span className="px-1.5 py-0.5 rounded text-[10px] font-mono border border-orange-400/35 bg-orange-500/15 text-orange-200">
-                            ⏰ {formatScheduledStartLabel(job.scheduled_start_at)}
+                            ⏰ {formatScheduledStartLabel(job.scheduled_start_at, Date.now(), job.scheduled_start_ts)}
                           </span>
                         )}
                     </div>

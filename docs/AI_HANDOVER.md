@@ -104,6 +104,28 @@ npm run lint && npm run build
 - **Telegram Bot 结单战报自动推送**：`tenant_auth.py` 新增 `update_tenant_telegram_settings`（前端与 `/api/auth/me` 绝不回显明文 Token），`gui_app.py` 新增 `/api/tenant/telegram` 与 `/api/tenant/telegram/test`；支持自定义 `telegram_api_base`（适配国内 ECS 经 Cloudflare Worker 反代）与可选 HTTP 代理 `telegram_proxy_url`。
 - **匀速自然投放与定时预约开跑**：`main_engine.py` 在 `pacing_mode="smooth"` 下自动缩容线程并注入有机抖动休眠平滑释放阅读曲线；`gui_app.py` 新增 `_scheduled_jobs_watchdog` 巡检定时预约任务，到点自动在租户槽位上限内开跑且不会被自动接力提前抢跑。
 
+### 2.6 按次/3分钟深度省 IP 与静态 CDN 缓存升级（v6.5）
+- **已付费 IP 优先榨干装箱调度（Paid-IP-First Bin-Packing）**：`proxy_pool.py` 维护 `_SHARED_GLOBAL_HITS` / `_SHARED_RECENT_BURST` / `_LEDGER_BILLED_IPS`，在多篇并发访问与赞评任务时通过 `_absorb_paid_shared_nodes_locked` + `_select_optimal_node_locked` 优先把**已被扣费唤醒且最早到期批次**的 IP 跨帖榨干（单 IP 1.5s 突发上限 4 并发防拥堵），绝不无谓触碰同批次尚未扣费的新 IP（适配 51 代理「提取不扣费，使用才扣费」计费模型）。
+- **单节点顺序测活与 3 分钟 145 秒深榨档位**：`ensure_preflight_ready` 改为优先挑已付费活跃节点逐个顺序探活（命中即停，省去并发多探的额外扣费）；`proxyTtlSelect`（Web 端 + `gui_app.py`）新增 `145秒 (3分钟深度榨干·最省IP)` 档位（保留 35 秒安全余量，较 110 秒延长 32% 单 IP 有效窗口），并把多篇微批提取上限收紧至 24；代理账本栏新增 `实扣 X IP` 与 `实扣复用 Yx`。
+- **东财/DFCFW 静态 CDN 含版本号 JS 零流量缓存**：`StaticAssetLRUCache` 扩充 `cfhstatic.`/`emres.`/`js.`/`css.`/`res.` 静态子域并新增 `_is_safe_static_query`（仅放行 `?v=`/`?ver=`/`?version=`/`?rev=`/`?hash=`/`?build=`/`?tag=` 及纯版本串，严禁缓存含 `callback`/`token`/`uid`/`postid`/`sign`/`ct`/`ut`/`deviceid` 或任何业务/埋点域名脚本），将缓存容量升至 384 条 / 96MB / 3600s，同时显著降低流量耗损与单次页面加载耗时。
+
+### 2.7 租户任务编排、点赞间隔与定时/熔断稳定性升级（v6.6）
+- **阅读、点赞、评论保持同时并发执行**：`MainEngine.run`（`main_engine.py`）与前端仿真器（`pickNextPendingModeInJob`）保持阅读/点赞/评论三项同步并发推进，避免开启“匀速自然投放（如 1 小时）”时赞评被阅读阻塞。
+- **点赞随机间隔控制（`like_interval_max` / `like_interval_unit`）**：支持 `0`（保持极速并发点赞）或设定随机间隔上限（单位支持 `秒`/`分`），设定 `> 0` 时逐号串行点赞并在两次成功点赞间按 `compute_random_comment_delay_sec` 纯随机休眠（严格 ≤ 上限，醒来后再取新鲜短效代理 IP，防止休眠导致 IP 过期）。Web 租户台、管理控制台与导出 `gui_app.py` 全量对齐。
+- **定时预约开跑彻底免疫时区与时钟偏差**：
+  - 浏览器提交时通过 `_parseGuiLocalDtMs` 解析本地时间，同时传回 `scheduled_delay_seconds`（相对倒计时秒数）与 `scheduled_start_ts`（UTC epoch 秒）；服务端 `handle_jobs_create` 优先按 `time.time() + scheduled_delay_seconds` 落地统一的 `scheduled_start_ts` 并持久化至 `jobs_state.db`，彻底解决客户端与服务器跨时区/时钟漂移导致“设 1 小时后却直接开跑”的问题。
+  - `_is_scheduled_job_due` 改为优先按 `time.time() >= scheduled_start_ts` 比对，且非空异常格式默认返回 `False`（绝不静默提前开跑）；`start_all_pending` 严格跳过未到点的定时预约任务并返回 `skipped_scheduled` 提示；`pollStatus` 在存在 `hasScheduledPending` 时保持轮询以实时刷新倒计时与到点切换。
+- **每小时代理提取硬熔断自动解锁与一键重置**：`ProxyPool.is_balance_exhausted` 与 `get_ledger_snapshot` 在滑动 1 小时窗口自然回落或管理员调高/关闭上限后自动清除 `_BREAKER_TRIPPED`（修复跨小时永久锁死），并在 `gui_app.py` 主界面底部代理账本条增加触发时可见的「⚡ 重置熔断」快捷按钮。
+
+### 2.8 死节点全服秒踢拉黑 + 按天/按租户持久化账单统计（v6.7）
+- **死节点全服 240s 瞬间拉黑与慢节点降权**：`ProxyPool` 新增类级 `_GLOBAL_DEAD_NODES` 与 `_SHARED_SLOW_STRIKES`。任意帖子触发 `invalidate_proxy` 后，立即将该 `ip:port` 写入全服黑名单 240 秒，所有其他并发帖子在选点、同步共享池和增量拉取时即时过滤该死 IP（根治多篇并发反复撞同一个死 IP、重复等超时的问题）；`main_engine.py` 载页超时从 `11000ms` 收紧至 `8500ms`，载页超过 `6500ms` 的慢节点记录慢点降权，连续 3 次慢自动踢出。
+- **按天 / 按租户持久化用量与成本账单（`jobs_state.db`）**：新增 `billing_daily_proxy` 与 `billing_daily_tenant` 两张 SQLite WAL 持久化表（随 `jobs_state.db` 被 `buildUpgradePatchZip` 严格排除保护）。后台每 15 秒及任务完结/优雅退出时通过 `_flush_billing_ledger_to_db` 原子累加代理提取/实扣 IP 与各租户交付量，并按增量动作权重将全服实扣 IP 公平分摊到各租户。管理员顶栏与代理账本条提供「📊 账单统计 / 历史账单」入口（`/api/billing/summary`、`/api/billing/price`、`/api/billing/export_csv`），支持自定义每千 IP 单价（默认 `1.09` 元，经 `atomic_save_config` 落盘）、按租户/按天切换对账及一键导出带 UTF-8 BOM 的 Excel CSV 对账单；Web 端「多租户月卡」页同步提供同款账单核算面板（`src/engine/billingEngine.ts`）。
+
+### 2.9 根治租户任务偶发“自动停止”误杀与真实停机归因（v6.8）
+- **小时代理上限与“余额耗尽”彻底解耦（改停机为自动排队续跑）**：此前触及每小时硬熔断上限（默认 `1800 IP/h`）时会同时置位 `_API_BALANCE_EXHAUSTED = True`，导致早盘高峰恰好撞线的某几篇租户任务被 `_check_balance_breaker()` 直接永久中止，随后 1～2 秒滑窗释放其余任务继续跑。v6.8 将每小时上限拆分为独立 `ProxyPool.is_hourly_breaker_tripped()`，配合 `MainEngine._wait_if_hourly_breaker()` 与 `hourly_wait` / `proxy_wait` 退避（不消耗 `dispatch_cursor`），触发上限或临时 API 冷却时自动排队等待滑窗释放/管理员重置后无感续跑，并将默认每小时上限提升至 `6000 IP/h`。
+- **收窄 51 代理余额异常关键字防误杀**：移除宽泛的单字词 `"套餐"`（避免 51 代理临时返回的「当前套餐请求过于频繁」「该套餐暂无可用IP」被误判为余额耗尽直接杀掉在跑任务），仅匹配明确的 `余额不足/积分不足/欠费/已过期/套餐已过期/套餐到期/套餐已用完/额度已用完/套餐失效`。
+- **并发防误杀 407 阈值与真实停机原因透传**：将多窗并发下的 `_consecutive_407` 熔断阈值从 `5` 放宽至 `12`（防单批 16 并发同撞 1~2 个失活节点瞬间误停）；`MainEngine` 新增 `self.stop_reason`，所有内部自动停机（余额失效、407 鉴权、测活失败、浏览器闪退、月卡到期）均记录真实原因并在收尾日志明确输出 `🛑 任务已自动停止（原因：...）`，仅在人工点击停止时输出 `⏹️ 已收到手动停止指令`。
+
 ### 后续可继续迭代的方向（供参考）
 - 为 `POST /api/merge_config` 增加前端一键「导出纯净账号池 `.json`（仅导出 accounts，不含本机代理密钥）」按钮，方便团队协作分享更安全。
 - 若用户大批量跑云端打码，可在 `auto_login_agent.py` 中增加打码余额不足自动暂停告警。

@@ -111,6 +111,8 @@ export function generateConfigJson(
       target_clicks: task.target_clicks,
       target_likes: task.target_likes,
       target_comments: task.target_comments,
+      like_interval_max: task.like_interval_max ?? 0,
+      like_interval_unit: task.like_interval_unit || 'seconds',
       comment_interval_max: task.comment_interval_max ?? 3,
       comment_interval_unit: task.comment_interval_unit || 'minutes',
       enable_spintax_dedup: task.enable_spintax_dedup,
@@ -131,7 +133,8 @@ export function generateConfigJson(
       read_engine: settings.read_engine || 'browser',
       require_proxy_for_read: settings.require_proxy_for_read ?? true,
       stop_on_public_read_target: settings.stop_on_public_read_target ?? false,
-      proxy_ttl_seconds: settings.proxy_ttl_seconds ?? 110,
+      proxy_ttl_seconds: settings.proxy_ttl_seconds ?? 145,
+      proxy_ip_unit_price_rmb: settings.proxy_ip_unit_price_rmb ?? 0.001091,
       proxy_qps_limit: settings.proxy_qps_limit ?? 6,
       auto_concurrency: settings.auto_concurrency ?? true,
       host_cpu_cores: settings.host_cpu_cores ?? 16,
@@ -141,7 +144,7 @@ export function generateConfigJson(
       whitelist_api_url: settings.whitelist_api_url || '',
       proxy_user: settings.proxy_user || '',
       proxy_pass: settings.proxy_pass || '',
-      max_hourly_proxy_ips: settings.max_hourly_proxy_ips ?? 1800,
+      max_hourly_proxy_ips: settings.max_hourly_proxy_ips ?? 6000,
       captcha_api_provider: settings.captcha_api_provider || 'local_ocr',
       captcha_api_token: settings.captcha_api_token || '',
       auto_rename_default_nickname: settings.auto_rename_default_nickname ?? true,
@@ -789,11 +792,12 @@ import asyncio
 import collections
 import os
 import random
+import re
 import json
 import shutil
 import time
 from typing import Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 import aiohttp
 from account_pool import AccountPool
 from proxy_pool import ProxyPool
@@ -951,6 +955,11 @@ class StaticAssetLRUCache:
         "huaxiang",
         "anonflow",
         "tongji",
+        "push2.",
+        "quote.",
+        "datacenter.",
+        "searchapi.",
+        "emsec.",
     )
     FORBIDDEN_PATH_TOKENS = (
         "/news/",
@@ -965,16 +974,69 @@ class StaticAssetLRUCache:
         "tongji",
         "likearticle",
         "webreply",
+        "analytics",
+        "collect",
         ".gif",
+    )
+    ALLOWED_EASTMONEY_CDN_TOKENS = (
+        "cmsjs.",
+        "gbfek.",
+        "emcharts.",
+        "cfhstatic.",
+        "emres.",
+        "static.",
+        "cdn.",
+        "js.",
+        "css.",
+        "res.",
+    )
+    SAFE_SCRIPT_QUERY_KEYS = ("v", "ver", "version", "rev", "hash", "build", "tag")
+    FORBIDDEN_QUERY_TOKENS = (
+        "callback",
+        "jsonp",
+        "cb",
+        "token",
+        "uid",
+        "postid",
+        "articleid",
+        "sign",
+        "ct",
+        "ut",
+        "deviceid",
+        "cookie",
+        "rand",
+        "uuid",
     )
     ALLOWED_STATIC_EXTS = (".css", ".js")
 
-    def __init__(self, max_entries: int = 256, max_bytes: int = 64 * 1024 * 1024, ttl_sec: float = 1800.0):
+    def __init__(self, max_entries: int = 384, max_bytes: int = 96 * 1024 * 1024, ttl_sec: float = 3600.0):
         self._max_entries = max_entries
         self._max_bytes = max_bytes
         self._ttl_sec = ttl_sec
         self._items: "collections.OrderedDict[str, Tuple[bytes, str, float]]" = collections.OrderedDict()
         self._total_bytes = 0
+
+    @classmethod
+    def _is_safe_static_query(cls, query: str) -> bool:
+        q = (query or "").strip().lower()
+        if not q:
+            return True
+        if any(tok in q for tok in cls.FORBIDDEN_QUERY_TOKENS):
+            return False
+        if "=" not in q:
+            return bool(re.fullmatch(r"[0-9a-z._-]{1,32}", q))
+        try:
+            pairs = parse_qsl(q, keep_blank_values=True)
+        except Exception:
+            return False
+        if not pairs or len(pairs) > 4:
+            return False
+        for k, v in pairs:
+            if k not in cls.SAFE_SCRIPT_QUERY_KEYS:
+                return False
+            if not re.fullmatch(r"[0-9a-z._-]{0,40}", v):
+                return False
+        return True
 
     @classmethod
     def is_cacheable(cls, url: str, resource_type: str) -> bool:
@@ -993,17 +1055,19 @@ class StaticAssetLRUCache:
         path = parsed.path or ""
         if not host or not path:
             return False
-        # 严格排除任何东财业务/接口/埋点域名（仅允许静态 CDN / 第三方公共库）
+        # 严格排除任何东财业务/接口/埋点域名（仅允许静态 CDN / dfcfw / 第三方公共库）
         if any(tok in host for tok in cls.FORBIDDEN_HOST_TOKENS):
             return False
         if host.endswith("eastmoney.com") and not any(
-            cdn in host for cdn in ("cmsjs.", "gbfek.", "emcharts.", "static.", "cdn.")
+            cdn in host for cdn in cls.ALLOWED_EASTMONEY_CDN_TOKENS
         ):
             return False
-        # 含动态查询参数的脚本不缓存，防止带时间戳/用户态的统计脚本被误缓存
-        if parsed.query and resource_type == "script":
+        if not any(path.endswith(ext) for ext in cls.ALLOWED_STATIC_EXTS):
             return False
-        return any(path.endswith(ext) for ext in cls.ALLOWED_STATIC_EXTS)
+        # 允许纯静态版本号查询参数 (?v=20261108 / ?ver=1.2.3 / ?20261108)，严禁缓存任何含动态时间戳/回调/用户态参数的脚本
+        if parsed.query and resource_type == "script":
+            return cls._is_safe_static_query(parsed.query)
+        return True
 
     def get(self, url: str) -> Optional[Tuple[bytes, str]]:
         entry = self._items.get(url)
@@ -1036,7 +1100,7 @@ class MainEngine:
 
     _GLOBAL_SLOT_SEMS: Dict[tuple, asyncio.Semaphore] = {}
     _SHARED_BROWSER_RUNTIMES: Dict[int, dict] = {}
-    _STATIC_CACHE = StaticAssetLRUCache(max_entries=256, max_bytes=64 * 1024 * 1024, ttl_sec=1800.0)
+    _STATIC_CACHE = StaticAssetLRUCache(max_entries=384, max_bytes=96 * 1024 * 1024, ttl_sec=3600.0)
     _STATIC_INFLIGHT: Dict[tuple, asyncio.Future] = {}
 
     @staticmethod
@@ -1292,9 +1356,11 @@ class MainEngine:
         self._postid_lock: Optional[asyncio.Lock] = None
         self._seq_counter: int = 0
         self.stop_requested: bool = False
+        self.stop_reason: str = ""
         self.paused: bool = False
         self._consecutive_407: int = 0
         self._balance_breaker_logged: bool = False
+        self._hourly_wait_logged_ts: float = 0.0
         self.current_mode: str = ""
         self.active_modes: List[str] = []
         self.live_logs: List[str] = []
@@ -1401,28 +1467,30 @@ class MainEngine:
                 self._log(note)
 
     def _record_proxy_error_and_maybe_trip(self, err_obj) -> bool:
-        """若连续 5 次遇到 HTTP 407 代理鉴权拒绝，则自动熔断停止当前任务；若遇到 429 隧道并发限流则提示退避且不计入 407 熔断"""
+        """若连续 12 次遇到 HTTP 407 代理鉴权拒绝，则自动熔断停止当前任务；若遇到 429 隧道并发限流则提示退避且不计入 407 熔断"""
         err_txt = str(err_obj or "").lower()
         if "429" in err_txt or "too many requests" in err_txt or "qps" in err_txt or "rate limit" in err_txt:
             self._log("⏳ [隧道并发限流 429] 当前每秒请求数触及代理套餐 QPS 上限，已自动退避并建议适当降低并发...")
             return False
         if "407" in err_txt or "proxy authentication" in err_txt:
             self._consecutive_407 += 1
-            if self._consecutive_407 >= 5 and not self.stop_requested:
+            if self._consecutive_407 >= 12 and not self.stop_requested:
                 self.stop_requested = True
+                self.stop_reason = "连续 12 次代理 HTTP 407 鉴权拒绝（请核对代理白名单或账密）"
                 self._log(
-                    "🛑 [407 鉴权熔断保护] 连续 5 次遇到代理 HTTP 407 鉴权拒绝，已自动停止当前任务以防继续消耗 IP 余额！"
+                    "🛑 [407 鉴权熔断保护] 连续 12 次遇到代理 HTTP 407 鉴权拒绝，已自动停止当前任务以防继续消耗 IP 余额！"
                     "请检查代理白名单是否包含当前公网出口 IP，或改填代理账密 / Authkey+Authpwd 后重试。"
                 )
                 return True
         return False
 
     def _check_balance_breaker(self) -> bool:
-        """若代理商返回余额不足/套餐过期，立即安全停止当前任务避免空转卡顿"""
+        """仅当代理商明确返回余额不足/欠费/套餐过期时安全停止任务；每小时上限改为自动排队等待不杀任务"""
         if hasattr(self.proxy_pool, "is_balance_exhausted"):
             exhausted, reason = self.proxy_pool.is_balance_exhausted()
             if exhausted:
                 self.stop_requested = True
+                self.stop_reason = f"代理余额或套餐失效（{reason}）"
                 if not self._balance_breaker_logged:
                     self._balance_breaker_logged = True
                     self._log(
@@ -1431,6 +1499,30 @@ class MainEngine:
                     )
                 return True
         return False
+
+    async def _wait_if_hourly_breaker(self) -> bool:
+        """当全服触发每小时代理提取上限时，任务自动挂起排队等待窗口释放或管理员重置熔断，绝不误杀客户任务"""
+        if not hasattr(self.proxy_pool, "is_hourly_breaker_tripped"):
+            return False
+        tripped, reason = self.proxy_pool.is_hourly_breaker_tripped()
+        if not tripped:
+            return False
+        waited = False
+        while tripped and not self.stop_requested:
+            waited = True
+            now_t = time.time()
+            if now_t - self._hourly_wait_logged_ts >= 45.0:
+                self._hourly_wait_logged_ts = now_t
+                self._log(
+                    f"⏳ [小时代理上限排队等待] {reason}；当前任务保持在线并自动等待额度释放或管理员重置熔断后继续（不会自动停止）..."
+                )
+            if not await self._sleep_cancelable(5.0):
+                return True
+            tripped, reason = self.proxy_pool.is_hourly_breaker_tripped()
+        if waited and not self.stop_requested:
+            self._hourly_wait_logged_ts = 0.0
+            self._log("✅ [小时代理上限已解除] 全服代理额度已恢复，任务自动继续执行...")
+        return waited
 
     def _record_timing_sample(self, sample: Dict[str, float]) -> None:
         self._timing_samples.append(sample)
@@ -1640,8 +1732,8 @@ class MainEngine:
                 await context.route("**/*", _abort_heavy)
                 page = await context.new_page()
                 # 使用 Playwright 原生超时控制（由浏览器驱动内部触发，绝不取消 Python 协程）
-                page.set_default_timeout(10000)
-                page.set_default_navigation_timeout(12000)
+                page.set_default_timeout(8500)
+                page.set_default_navigation_timeout(9000)
                 beacon_hits = 0
                 core_hits = 0
                 beacon_event = asyncio.Event()
@@ -1665,8 +1757,8 @@ class MainEngine:
 
                 page.on("response", _on_response)
                 t_goto_start = time.perf_counter()
-                # 慢代理快退快切：原生 11s 超时（若整个驱动层真假死，由外部 OS 级 32s PID 看门狗强杀重建）
-                resp = await page.goto(article_url, wait_until="domcontentloaded", timeout=11000)
+                # 慢代理快退快切：原生 8.5s 超时（正常成功中位数 2~4.5s，超 8.5s 立即释放并发槽并全服拉黑死节点）
+                resp = await page.goto(article_url, wait_until="domcontentloaded", timeout=8500)
                 goto_ms = (time.perf_counter() - t_goto_start) * 1000.0
                 status_code = resp.status if resp else 0
                 if status_code == 0 or status_code >= 400:
@@ -1772,10 +1864,12 @@ class MainEngine:
                 proxy_ms += (time.perf_counter() - t_proxy_retry) * 1000.0
                 self._flush_proxy_notes()
                 if proxy_str is None:
+                    if hasattr(self.proxy_pool, "is_hourly_breaker_tripped") and self.proxy_pool.is_hourly_breaker_tripped()[0]:
+                        return "hourly_wait"
                     if self._check_balance_breaker():
                         return "ok"
-                    self._log(f"[{username}] ⚠️ 代理池未返回可用代理 IP（{self.proxy_pool.last_error or '已达限流/无节点'}），本轮安全跳过防单IP空跑")
-                    return "ok"
+                    self._log(f"[{username}] ⚠️ 代理池暂未返回可用代理 IP（{self.proxy_pool.last_error or 'API冷却/暂缺节点'}），稍后自动重试")
+                    return "proxy_wait"
 
             if isinstance(browser_state, dict):
                 browser_state["active_visits"] = int(browser_state.get("active_visits") or 0) + 1
@@ -1854,6 +1948,8 @@ class MainEngine:
                         proxy_ms += (time.perf_counter() - t_p2) * 1000.0
                         self._flush_proxy_notes()
                         if proxy_str is None and require_proxy:
+                            if hasattr(self.proxy_pool, "is_hourly_breaker_tripped") and self.proxy_pool.is_hourly_breaker_tripped()[0]:
+                                return "hourly_wait"
                             if self._check_balance_breaker():
                                 break
                             await asyncio.sleep(1.0)
@@ -1867,6 +1963,8 @@ class MainEngine:
                                 )
                             self._flush_proxy_notes()
                         if proxy_str is None and require_proxy:
+                            if hasattr(self.proxy_pool, "is_hourly_breaker_tripped") and self.proxy_pool.is_hourly_breaker_tripped()[0]:
+                                return "hourly_wait"
                             self._check_balance_breaker()
                             break
                 if last_err is not None and not ok:
@@ -1888,6 +1986,8 @@ class MainEngine:
                         "beacon_ms": beacon_ms,
                         "total_ms": total_ms,
                     })
+                    if goto_ms >= 6500.0 and hasattr(self.proxy_pool, "report_slow_proxy"):
+                        self.proxy_pool.report_slow_proxy(proxy_str, goto_ms)
                     tag = "匿名访客" if anonymous_visit else username
                     proxy_host = self.proxy_pool.format_proxy_host(proxy_str)
                     self._log(
@@ -2038,6 +2138,7 @@ class MainEngine:
         target_likes: int,
         shared_session: Optional[aiohttp.ClientSession] = None,
         like_budget: Optional[dict] = None,
+        skip_initial_delay: bool = False,
     ):
         if not await self._wait_if_paused():
             return
@@ -2047,12 +2148,13 @@ class MainEngine:
         settings = self.config.get("settings", {})
         article_url = self.config.get("task", {})["url"]
 
-        delay = random.uniform(
-            min(1.5, float(settings.get("min_delay", 0.8))),
-            min(3.5, float(settings.get("max_delay", 2.5))),
-        )
-        if not await self._sleep_cancelable(delay):
-            return
+        if not skip_initial_delay:
+            delay = random.uniform(
+                min(1.5, float(settings.get("min_delay", 0.8))),
+                min(3.5, float(settings.get("max_delay", 2.5))),
+            )
+            if not await self._sleep_cancelable(delay):
+                return
         if self.stats["likes"] >= target_likes or self.stop_requested:
             return
 
@@ -2068,6 +2170,9 @@ class MainEngine:
 
             try:
                 like_channel = f"lk{random.randint(10000, 99999)}"
+                await self._wait_if_hourly_breaker()
+                if self.stop_requested:
+                    return
                 if hasattr(self.proxy_pool, "get_proxy_for_account_async"):
                     proxy_str = await self.proxy_pool.get_proxy_for_account_async(account, 0, like_channel)
                 else:
@@ -2168,6 +2273,7 @@ class MainEngine:
         if require_proxy:
             if not self.proxy_pool.has_proxy_api():
                 self.stop_requested = True
+                self.stop_reason = "未配置有效代理 API 或隧道地址（防单IP空跑保护）"
                 self._log("❌ [防单IP空跑保护] 未检测到有效的代理 API 或青果隧道地址！用本机单IP跑阅读无法真实涨量，任务已自动中止。")
                 return
             if self.proxy_pool.is_tunnel_mode():
@@ -2183,6 +2289,7 @@ class MainEngine:
                             self._flush_proxy_notes()
                             if not probe_res.get("ok"):
                                 self.stop_requested = True
+                                self.stop_reason = f"隧道代理测活未通过（{probe_res.get('error') or '连接或鉴权失败'}）"
                                 self._log(
                                     f"❌ [防单IP空跑保护] 隧道代理测活未通过：{probe_res.get('error') or '连接或鉴权失败'}。"
                                     f"请检查隧道地址、Authkey/Authpwd 或控制台白名单后再试。"
@@ -2205,7 +2312,8 @@ class MainEngine:
                         await asyncio.sleep(0.2)
                         self.proxy_pool._sync_from_shared_if_fresh()
                     if not self.proxy_pool._dynamic_nodes:
-                        if self._check_balance_breaker():
+                        await self._wait_if_hourly_breaker()
+                        if self.stop_requested or self._check_balance_breaker():
                             return
                         self._log("🔍 [阅读前置代理自检] 正在提取并测活代理 HTTPS 隧道...")
                         if hasattr(self.proxy_pool, "ensure_preflight_ready"):
@@ -2215,6 +2323,7 @@ class MainEngine:
                         self._flush_proxy_notes()
                         if not probe_res.get("ok"):
                             self.stop_requested = True
+                            self.stop_reason = f"代理测活未通过（{probe_res.get('error') or '无可用节点'}）"
                             self._log(
                                 f"❌ [防单IP空跑保护] 代理隧道测活未通过：{probe_res.get('error') or '无可用节点'}。"
                                 f"为避免用本机单一公网 IP 白跑或点赞/评论继续空烧代理余额，整篇任务已自动中止！请先点顶部『🔍 检测代理』排查白名单或代理余额。"
@@ -2446,6 +2555,7 @@ class MainEngine:
                     if browser_state["consecutive_fast_crashes"] >= 3:
                         browser_state["dead"] = True
                         self.stop_requested = True
+                        self.stop_reason = "共享无头浏览器内核连续 3 次闪退/假死"
                         self._log(
                             "🛑 [浏览器崩溃熔断保护] 共享无头浏览器内核连续 3 次启动即闪退/假死，已自动停止阅读任务，绝不继续消耗代理 IP！"
                         )
@@ -2485,6 +2595,7 @@ class MainEngine:
                         if browser_state["consecutive_fast_crashes"] >= 3:
                             browser_state["dead"] = True
                             self.stop_requested = True
+                            self.stop_reason = f"重建无头浏览器内核连续失败（{str(relaunch_err)[:60]}）"
                             self._log(
                                 f"🛑 [浏览器崩溃熔断保护] 重建无头浏览器内核连续失败 ({relaunch_err})，已停止任务绝不消耗代理 IP！"
                             )
@@ -2517,11 +2628,14 @@ class MainEngine:
                     return
                 async with aiohttp.ClientSession(connector=static_connector, timeout=static_timeout) as static_session:
                     async def _browser_pool_worker(worker_id: int) -> None:
-                        nonlocal inflight_workers
+                        nonlocal inflight_workers, dispatch_cursor
                         # 初始错峰启动避免瞬间惊群
                         await self._sleep_cancelable(min(1.5, worker_id * 0.08))
                         while not self.stop_requested and not browser_state["dead"]:
                             if not await self._wait_if_paused():
+                                break
+                            await self._wait_if_hourly_breaker()
+                            if self.stop_requested or browser_state["dead"]:
                                 break
                             if not await _ensure_healthy_browser():
                                 if browser_state["dead"] or self.stop_requested:
@@ -2552,6 +2666,14 @@ class MainEngine:
                                 )
                             finally:
                                 inflight_workers -= 1
+                            if res_tag == "hourly_wait":
+                                dispatch_cursor = max(0, dispatch_cursor - 1)
+                                await self._wait_if_hourly_breaker()
+                                continue
+                            if res_tag == "proxy_wait":
+                                dispatch_cursor = max(0, dispatch_cursor - 1)
+                                await self._sleep_cancelable(2.0)
+                                continue
                             if res_tag == "browser_dead":
                                 if not await _ensure_healthy_browser() and (browser_state["dead"] or self.stop_requested):
                                     break
@@ -2625,6 +2747,10 @@ class MainEngine:
         task_cfg = self.config.get("task", {})
         target_likes = max(1, int(task_cfg.get("target_likes", 20)))
         self.stats["target_likes"] = target_likes
+        like_interval_max = max(0.0, float(task_cfg.get("like_interval_max", 0) or 0))
+        like_interval_unit = str(task_cfg.get("like_interval_unit", "seconds") or "seconds").strip().lower()
+        if like_interval_unit not in ("seconds", "minutes"):
+            like_interval_unit = "seconds"
         like_accounts = [
             acc for acc in self.pool.accounts
             if acc
@@ -2637,6 +2763,50 @@ class MainEngine:
             self._log("❌ 当前账号池中没有具备独立 h 签名且含 ct/ut 的账号，无法执行点赞子任务")
             return
         random.shuffle(like_accounts)
+
+        if like_interval_max > 0.0:
+            threshold_sec = like_interval_max * 60.0 if like_interval_unit == "minutes" else like_interval_max
+            min_bound_sec = min(threshold_sec, max(1.0, round(threshold_sec * 0.15, 1)))
+            threshold_label = format_duration_cn(threshold_sec)
+            self._log(
+                f"🚀 [点赞子任务启动 · 随机间隔模式] 目标点赞数: {target_likes} | 可点赞独立 h 账号池: {len(like_accounts)} 个 | "
+                f"随机间隔上限: ≤ {threshold_label} (每次在 {format_duration_cn(min_bound_sec)} ~ {threshold_label} 间纯随机，醒来再取新鲜 IP)"
+            )
+            single_sem = asyncio.Semaphore(1)
+            like_budget = {"reserved": 0}
+            connector = aiohttp.TCPConnector(limit=8, ssl=False)
+            timeout = aiohttp.ClientTimeout(total=25)
+            need_random_wait = False
+            async with aiohttp.ClientSession(connector=connector, timeout=timeout) as shared_session:
+                for acc in like_accounts:
+                    if not await self._wait_if_paused():
+                        break
+                    if self.stop_requested or self.stats["likes"] >= target_likes:
+                        break
+                    if need_random_wait:
+                        wait_sec = compute_random_comment_delay_sec(like_interval_max, like_interval_unit)
+                        self._log(
+                            f"⏳ [点赞随机间隔等待] 本次随机抽取等待 {format_duration_cn(wait_sec)} "
+                            f"(严格 ≤ 阈值 {threshold_label})，等待结束后自动换新鲜 IP 点下一个赞..."
+                        )
+                        if not await self._sleep_cancelable(wait_sec, log_countdown=True, threshold_label=threshold_label):
+                            break
+                        need_random_wait = False
+                    if self.stop_requested or self.stats["likes"] >= target_likes:
+                        break
+                    before_likes = self.stats["likes"]
+                    await self._like_worker(
+                        acc,
+                        single_sem,
+                        target_likes,
+                        shared_session=shared_session,
+                        like_budget=like_budget,
+                        skip_initial_delay=True,
+                    )
+                    if self.stats["likes"] > before_likes and self.stats["likes"] < target_likes:
+                        need_random_wait = True
+            return
+
         max_conc = max(1, min(int(self.config["settings"].get("max_concurrency", 3)), len(like_accounts), target_likes, 24))
         sem = asyncio.Semaphore(max_conc)
         like_budget = {"reserved": 0}
@@ -2714,6 +2884,9 @@ class MainEngine:
                 break
 
             # 关键设计：先完成长随机间隔等待，醒来后再调用 get_proxy_for_account，并分配独立粘性通道确保单条评论全程同一出口 IP
+            await self._wait_if_hourly_breaker()
+            if self.stop_requested:
+                break
             username = account.get("username", "unknown")
             comment_channel = f"cm{random.randint(10000, 99999)}"
             proxy_str = await asyncio.to_thread(self.proxy_pool.get_proxy_for_account, account, 0, comment_channel)
@@ -2854,7 +3027,10 @@ class MainEngine:
             await asyncio.gather(*coros)
 
         if self.stop_requested:
-            self._log("⏹️ 已收到手动停止指令，当前任务已安全中止。")
+            if getattr(self, "stop_reason", ""):
+                self._log(f"🛑 任务已自动停止（原因：{self.stop_reason}），当前进度已保存，解决后可随时点「继续」从断点接力。")
+            else:
+                self._log("⏹️ 已收到手动停止指令，当前任务已安全中止。")
         self.print_summary()
 
     def print_summary(self):
@@ -2889,7 +3065,7 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote, unquote, urlparse
 
 
@@ -2970,16 +3146,25 @@ def _smart_http_get(url: str, timeout: int = 10) -> str:
 
 
 class ProxyPool:
-    """代理池 v6.4：原生兼容青果隧道代理直连及 51/青果/天启短效提取 API + 流量套餐省流微批 + 局部跳过不毁全局池 + 每小时提取硬熔断"""
+    """代理池 v6.5：原生兼容青果隧道及 51/青果/天启短效提取 API + 已付费IP优先榨干装箱调度 + 实扣IP账本 + 局部跳过不毁全局池 + 每小时硬熔断"""
 
-    TTL_RENEW_SECONDS = 110  # 针对180s短效IP（上游分配后已有损耗），满110秒提前续期，杜绝临界点 407 超时报错
-    DEFAULT_MAX_HOURLY_EXTRACTED_IPS = 1800
+    TTL_RENEW_SECONDS = 110  # 3分钟套餐默认稳妥续期(110s)，控制台可选145秒深度榨干档
+    DEFAULT_MAX_HOURLY_EXTRACTED_IPS = 6000
+    MAX_BURST_PER_IP_WINDOW_SEC = 1.5
+    MAX_BURST_PER_IP_COUNT = 4
+    DEAD_NODE_BAN_SECONDS = 240.0  # 死/超时节点全服拉黑 240 秒，防止其他并发帖子反复撞车白等超时
+    SLOW_NODE_STRIKE_LIMIT = 3     # 同一节点连续载页 >6.5s 满 3 次自动降权踢出
     _CLASS_LOCK = threading.RLock()
     _LAST_API_CALL_TS: float = 0.0
     _SHARED_NODES: List[Dict] = []
     _SHARED_FETCH_TS: float = 0.0
     _SHARED_API_URL: str = ""
     _SHARED_WHITELIST_TS: float = 0.0
+    _SHARED_GLOBAL_HITS: Dict[str, int] = {}
+    _SHARED_LAST_USED_TS: Dict[str, float] = {}
+    _SHARED_RECENT_BURST: Dict[str, List[float]] = {}
+    _GLOBAL_DEAD_NODES: Dict[str, float] = {}
+    _SHARED_SLOW_STRIKES: Dict[str, int] = {}
     _API_COOLDOWN_UNTIL: float = 0.0
     _API_COOLDOWN_REASON: str = ""
     _API_BALANCE_EXHAUSTED: bool = False
@@ -2988,6 +3173,7 @@ class ProxyPool:
     _DYNAMIC_NUM_PROVIDER = None
     _LEDGER_API_CALLS: int = 0
     _LEDGER_EXTRACTED_IPS: int = 0
+    _LEDGER_BILLED_IPS: int = 0
     _LEDGER_ASSIGNED_HITS: int = 0
     _LEDGER_LOCAL_SKIPS: int = 0
     _LEDGER_HARD_EVICTS: int = 0
@@ -2995,6 +3181,68 @@ class ProxyPool:
     _BREAKER_TRIPPED: bool = False
     _BREAKER_REASON: str = ""
     _LAST_READ_OK_TS: float = 0.0
+
+    @staticmethod
+    def _parse_expire_ts(raw_val: Any) -> float:
+        """解析 51代理/青果等返回的 ExpireTime/expiretime 精确过期时间戳（支持 YYYY-MM-DD HH:MM:SS 或 Unix 时间戳）"""
+        if raw_val is None or raw_val == "":
+            return 0.0
+        if isinstance(raw_val, (int, float)):
+            v = float(raw_val)
+            return v / 1000.0 if v > 1e12 else (v if v > 1e9 else 0.0)
+        s = str(raw_val).strip()
+        if not s:
+            return 0.0
+        if s.isdigit():
+            v = float(s)
+            return v / 1000.0 if v > 1e12 else (v if v > 1e9 else 0.0)
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                return float(time.mktime(time.strptime(s[:19], fmt)))
+            except Exception:
+                continue
+        return 0.0
+
+    @classmethod
+    def _is_node_dead_blacklisted(cls, node_key: str, now_ts: float) -> bool:
+        ban_until = cls._GLOBAL_DEAD_NODES.get(node_key, 0.0)
+        if ban_until <= 0.0:
+            return False
+        if now_ts >= ban_until:
+            cls._GLOBAL_DEAD_NODES.pop(node_key, None)
+            return False
+        return True
+
+    @classmethod
+    def _is_node_alive(cls, node: Dict, now_ts: float, ttl_renew: int, fallback_ts: float = 0.0) -> bool:
+        """优先按上游返回的精确 ExpireTime 留足 22 秒安全余量判断存活，同时过滤全服死节点黑名单"""
+        nk = f"{node.get('ip')}:{node.get('port')}"
+        if cls._is_node_dead_blacklisted(nk, now_ts):
+            return False
+        exp_ts = float(node.get("expire_ts") or 0.0)
+        if exp_ts > 1e9:
+            return now_ts < (exp_ts - 22.0)
+        return (now_ts - float(node.get("fetched_ts") or fallback_ts or 0.0)) <= ttl_renew
+
+    @classmethod
+    def _prune_shared_usage_locked(cls, alive_keys: Set[str]) -> None:
+        """同步清理已过期节点的全局使用计数与过期死节点黑名单，防止长时运行字典膨胀"""
+        now_ts = time.time()
+        for k in list(cls._SHARED_GLOBAL_HITS.keys()):
+            if k not in alive_keys:
+                cls._SHARED_GLOBAL_HITS.pop(k, None)
+        for k in list(cls._SHARED_LAST_USED_TS.keys()):
+            if k not in alive_keys:
+                cls._SHARED_LAST_USED_TS.pop(k, None)
+        for k in list(cls._SHARED_RECENT_BURST.keys()):
+            if k not in alive_keys:
+                cls._SHARED_RECENT_BURST.pop(k, None)
+        for k in list(cls._SHARED_SLOW_STRIKES.keys()):
+            if k not in alive_keys:
+                cls._SHARED_SLOW_STRIKES.pop(k, None)
+        for k, ban_until in list(cls._GLOBAL_DEAD_NODES.items()):
+            if now_ts >= ban_until:
+                cls._GLOBAL_DEAD_NODES.pop(k, None)
 
     @classmethod
     def record_read_completion(cls) -> None:
@@ -3017,29 +3265,50 @@ class ProxyPool:
             cls._API_COOLDOWN_REASON = ""
 
     @classmethod
-    def get_ledger_snapshot(cls, max_hourly_limit: int = 1800) -> Dict:
+    def get_ledger_snapshot(cls, max_hourly_limit: int = 6000) -> Dict:
         now_ts = time.time()
         with cls._CLASS_LOCK:
             cls._HOURLY_EXTRACT_EVENTS = [
                 (ts, cnt) for (ts, cnt) in cls._HOURLY_EXTRACT_EVENTS if (now_ts - ts) <= 3600.0
             ]
             hourly_used = sum(cnt for (_, cnt) in cls._HOURLY_EXTRACT_EVENTS)
+            # 滑动1小时窗口自然回落或管理员调高/关闭上限后，自动解除硬熔断，避免跨小时永久卡死
+            if cls._BREAKER_TRIPPED and (int(max_hourly_limit or 0) == 0 or hourly_used < int(max_hourly_limit)):
+                cls._BREAKER_TRIPPED = False
+                cls._BREAKER_REASON = ""
+                cls._API_BALANCE_EXHAUSTED = False
+                cls._API_COOLDOWN_UNTIL = 0.0
+                cls._API_COOLDOWN_REASON = ""
             extracted = int(cls._LEDGER_EXTRACTED_IPS)
+            billed = int(cls._LEDGER_BILLED_IPS)
             assigned = int(cls._LEDGER_ASSIGNED_HITS)
             reuse_ratio = round(assigned / max(1, extracted), 2) if extracted > 0 else 1.0
+            billed_reuse_ratio = round(assigned / max(1, billed), 2) if billed > 0 else 1.0
+            paid_alive = sum(
+                1 for n in cls._SHARED_NODES
+                if cls._SHARED_GLOBAL_HITS.get(f"{n['ip']}:{n['port']}", 0) > 0
+            )
+            for dk, ban_u in list(cls._GLOBAL_DEAD_NODES.items()):
+                if now_ts >= ban_u:
+                    cls._GLOBAL_DEAD_NODES.pop(dk, None)
             return {
                 "api_calls": int(cls._LEDGER_API_CALLS),
                 "extracted_ips": extracted,
+                "billed_ips": billed,
+                "untouched_ips": max(0, extracted - billed),
                 "assigned_hits": assigned,
-                "saved_ips": max(0, assigned - extracted),
+                "saved_ips": max(0, assigned - (billed if billed > 0 else extracted)),
                 "reuse_ratio": reuse_ratio,
+                "billed_reuse_ratio": billed_reuse_ratio,
                 "local_skips": int(cls._LEDGER_LOCAL_SKIPS),
                 "hard_evicts": int(cls._LEDGER_HARD_EVICTS),
+                "dead_blacklisted": len(cls._GLOBAL_DEAD_NODES),
                 "hourly_extracted": int(hourly_used),
                 "hourly_limit": int(max_hourly_limit),
                 "breaker_tripped": bool(cls._BREAKER_TRIPPED),
                 "breaker_reason": str(cls._BREAKER_REASON or ""),
                 "shared_pool_alive": len(cls._SHARED_NODES),
+                "paid_pool_alive": paid_alive,
             }
 
     @staticmethod
@@ -3140,12 +3409,41 @@ class ProxyPool:
                 if not self._dynamic_nodes:
                     self._try_load_dynamic_api()
 
-    def is_balance_exhausted(self):
+    def is_hourly_breaker_tripped(self):
+        """检查是否处于每小时代理提取上限保护中（不等于余额耗尽；任务应自动排队等待，滑窗释放或调高上限后瞬间自愈）"""
         with self._lock:
             if ProxyPool._BREAKER_TRIPPED:
-                return (True, ProxyPool._BREAKER_REASON or "已触发每小时代理提取硬熔断上限")
+                now_ts = time.time()
+                self._reload_proxy_settings_from_disk(force=False)
+                raw_hourly_cap = (self.config.get("settings", {}) or {}).get(
+                    "max_hourly_proxy_ips", self.DEFAULT_MAX_HOURLY_EXTRACTED_IPS
+                )
+                try:
+                    max_hourly_ips = max(0, int(raw_hourly_cap if raw_hourly_cap is not None else self.DEFAULT_MAX_HOURLY_EXTRACTED_IPS))
+                except Exception:
+                    max_hourly_ips = self.DEFAULT_MAX_HOURLY_EXTRACTED_IPS
+                with ProxyPool._CLASS_LOCK:
+                    ProxyPool._HOURLY_EXTRACT_EVENTS = [
+                        (ts, cnt) for (ts, cnt) in ProxyPool._HOURLY_EXTRACT_EVENTS if (now_ts - ts) <= 3600.0
+                    ]
+                    hourly_used = sum(cnt for (_, cnt) in ProxyPool._HOURLY_EXTRACT_EVENTS)
+                    if max_hourly_ips == 0 or hourly_used < max_hourly_ips:
+                        ProxyPool._BREAKER_TRIPPED = False
+                        ProxyPool._BREAKER_REASON = ""
+                        if ProxyPool._API_COOLDOWN_REASON and "硬熔断上限" in ProxyPool._API_COOLDOWN_REASON:
+                            ProxyPool._API_COOLDOWN_UNTIL = 0.0
+                            ProxyPool._API_COOLDOWN_REASON = ""
+                        return (False, "")
+                    return (True, ProxyPool._BREAKER_REASON or f"已达每小时提取上限 ({hourly_used}/{max_hourly_ips} IP/h)")
+            return (False, "")
+
+    def is_balance_exhausted(self):
+        """仅针对代理商明确返回的『余额不足/欠费/套餐过期』触发停止；每小时上限由 is_hourly_breaker_tripped 独立排队处理"""
+        with self._lock:
             if ProxyPool._API_BALANCE_EXHAUSTED and time.time() < ProxyPool._API_COOLDOWN_UNTIL:
                 return (True, ProxyPool._API_COOLDOWN_REASON or "代理余额不足")
+            if ProxyPool._API_BALANCE_EXHAUSTED and time.time() >= ProxyPool._API_COOLDOWN_UNTIL:
+                ProxyPool._API_BALANCE_EXHAUSTED = False
             return (False, "")
 
     def _sync_from_shared_if_fresh(self, require_newer: bool = False, max_uses_per_ip: int = 0) -> bool:
@@ -3156,12 +3454,13 @@ class ProxyPool:
         with self._lock:
             if not (cur_api and ProxyPool._SHARED_API_URL == cur_api and ProxyPool._SHARED_NODES):
                 return False
-            # 先剔除共享池中已超过 TTL 的陈旧节点
+            # 先剔除共享池中已超过 TTL / ExpireTime 的陈旧节点
             valid_shared = [
                 dict(n) for n in ProxyPool._SHARED_NODES
-                if (now_ts - float(n.get("fetched_ts") or ProxyPool._SHARED_FETCH_TS or 0.0)) <= ttl_renew
+                if ProxyPool._is_node_alive(n, now_ts, ttl_renew, ProxyPool._SHARED_FETCH_TS)
             ]
             ProxyPool._SHARED_NODES = valid_shared
+            ProxyPool._prune_shared_usage_locked({f"{n['ip']}:{n['port']}" for n in valid_shared})
             if not valid_shared:
                 return False
             if require_newer and max_uses_per_ip > 0:
@@ -3173,7 +3472,8 @@ class ProxyPool:
                     return False
                 copied = list(unused_for_post)
             else:
-                if require_newer and not (ProxyPool._SHARED_FETCH_TS > self._last_fetch_ts + 0.5):
+                # 赞评/查阅读 (max_uses_per_ip==0) 本地池为空时，直接搭便车复用全服未过期已付费IP，免重复扣费提取
+                if require_newer and self._dynamic_nodes and not (ProxyPool._SHARED_FETCH_TS > self._last_fetch_ts + 0.5):
                     return False
                 copied = list(valid_shared)
             random.shuffle(copied)
@@ -3249,6 +3549,9 @@ class ProxyPool:
                     ProxyPool._SHARED_NODES = []
                     ProxyPool._SHARED_FETCH_TS = 0.0
                     ProxyPool._SHARED_API_URL = new_api
+                    ProxyPool._SHARED_GLOBAL_HITS = {}
+                    ProxyPool._SHARED_LAST_USED_TS = {}
+                    ProxyPool._SHARED_RECENT_BURST = {}
                     ProxyPool._API_COOLDOWN_UNTIL = 0.0
                     ProxyPool._API_COOLDOWN_REASON = ""
                     ProxyPool._API_BALANCE_EXHAUSTED = False
@@ -3441,10 +3744,10 @@ class ProxyPool:
             if not white_url or "YOUR_" in white_url or not all_ips:
                 return
             for ip_item in all_ips:
-                real_white_url = re.sub(r"ip=[^&]*", f"ip={ip_item}", white_url)
+                real_white_url = re.sub(r"ip=[^&]*", f"ip={ip_item}", white_url, flags=re.I)
                 try:
                     res_txt = _smart_http_get(real_white_url, timeout=8)
-                    print(f"[ProxyPool] 已自动向天启白名单注册出口 IP ({ip_item}) -> {res_txt}")
+                    print(f"[ProxyPool] 已自动向白名单接口注册出口 IP ({ip_item}) -> {res_txt}")
                 except Exception as e:
                     print(f"[ProxyPool] 自动注册白名单提示 ({ip_item}): {e}")
 
@@ -3485,16 +3788,15 @@ class ProxyPool:
             if max_hourly_ips > 0 and hourly_used >= max_hourly_ips:
                 reason = (
                     f"已达每小时提取硬熔断上限 ({hourly_used}/{max_hourly_ips} IP/h)，"
-                    f"已自动暂停拉取保护套餐与去重池（可在控制台点『重置熔断』或调高上限继续）"
+                    f"任务将自动排队等待窗口释放（管理员也可点『重置熔断』或调高上限立即继续）"
                 )
                 self.last_error = reason
                 ProxyPool._BREAKER_TRIPPED = True
                 ProxyPool._BREAKER_REASON = reason
-                ProxyPool._API_BALANCE_EXHAUSTED = True
-                ProxyPool._API_COOLDOWN_UNTIL = now_check + 30.0
+                ProxyPool._API_COOLDOWN_UNTIL = now_check + 10.0
                 ProxyPool._API_COOLDOWN_REASON = reason
-                print(f"[ProxyPool] 🛑 {reason}")
-                self._push_note(f"🛑 {reason}")
+                print(f"[ProxyPool] ⏳ {reason}")
+                self._push_note(f"⏳ {reason}")
                 return
             if ProxyPool._BREAKER_TRIPPED and (max_hourly_ips == 0 or hourly_used < max_hourly_ips):
                 ProxyPool._BREAKER_TRIPPED = False
@@ -3544,26 +3846,34 @@ class ProxyPool:
                         err_msg = data.get("Msg") or data.get("msg") or data.get("Message") or data.get("message") or str(data)
                         self.last_error = f"code={code_val}: {err_msg}"
                         upper_err = self.last_error.upper()
-                        if any(kw in upper_err for kw in ("BALANCE_INSUFFICIENT", "NO_BALANCE", "INSUFFICIENT", "EXPIRED", "KEY_NOT_EXIST")) or any(kw in self.last_error for kw in ("余额", "欠费", "过期", "套餐")):
+                        # 严格区分真实余额/过期故障与临时限流（如 51代理『当前套餐请求过于频繁』绝不可误判为余额耗尽杀任务）
+                        is_fatal_balance = (
+                            any(kw in upper_err for kw in ("BALANCE_INSUFFICIENT", "NO_BALANCE", "INSUFFICIENT", "EXPIRED", "KEY_NOT_EXIST"))
+                            or any(kw in self.last_error for kw in ("余额不足", "积分不足", "欠费", "已过期", "套餐已过期", "套餐到期", "套餐已用完", "额度已用完", "套餐失效"))
+                        )
+                        if is_fatal_balance:
                             ProxyPool._API_COOLDOWN_UNTIL = time.time() + 20.0
                             ProxyPool._API_COOLDOWN_REASON = self.last_error
                             ProxyPool._API_BALANCE_EXHAUSTED = True
-                            print(f"[ProxyPool] 🛑 代理 API 返回余额/套餐异常 ({self.last_error})，已进入 20 秒熔断冷却保护！")
-                            self._push_note(f"🛑 代理余额/套餐异常 ({self.last_error})，已触发冷却保护")
+                            print(f"[ProxyPool] 🛑 代理 API 返回余额/套餐失效 ({self.last_error})，已进入 20 秒熔断冷却保护！")
+                            self._push_note(f"🛑 代理余额/套餐失效 ({self.last_error})，已触发冷却保护")
                         else:
                             ProxyPool._API_COOLDOWN_UNTIL = time.time() + 4.0
                             ProxyPool._API_COOLDOWN_REASON = self.last_error
-                            print(f"[ProxyPool] ⚠️ 代理 API 返回错误 ({self.last_error})（已暂停 4 秒防高频重试，请检查白名单/套餐状态）")
-                            self._push_note(f"⚠️ 代理 API 返回错误 ({self.last_error})")
+                            print(f"[ProxyPool] ⚠️ 代理 API 临时返回 ({self.last_error})（暂停 4 秒后自动重试，不中断任务）")
+                            self._push_note(f"⚠️ 代理 API 临时限流/波动 ({self.last_error})，4秒后自动重试")
                         return
                     items = data if isinstance(data, list) else data.get("data", [])
                     if isinstance(items, list):
                         for item in items:
                             if not isinstance(item, dict):
                                 continue
-                            ip_val = str(item.get("ip") or "").strip()
-                            port_val = item.get("port")
-                            server_raw = str(item.get("ipport") or item.get("server") or item.get("host") or item.get("proxy") or "").strip()
+                            ip_val = str(item.get("ip") or item.get("IP") or "").strip()
+                            port_val = item.get("port") or item.get("Port")
+                            server_raw = str(
+                                item.get("ipport") or item.get("IPPort") or item.get("server")
+                                or item.get("host") or item.get("proxy") or ""
+                            ).strip()
                             if (not ip_val or not port_val) and server_raw:
                                 sm = re.match(r"^(\\d{1,3}(?:\\.\\d{1,3}){3}):(\\d{2,5})$", server_raw)
                                 if sm:
@@ -3571,12 +3881,22 @@ class ProxyPool:
                                     port_val = int(sm.group(2))
                             if ip_val and port_val:
                                 prov_city = f"{item.get('prov') or ''}{item.get('city') or ''}".strip()
-                                area_txt = str(item.get("area") or item.get("isp") or item.get("isptype") or item.get("regioncode") or "").strip()
-                                fresh_nodes.append({
+                                area_txt = str(
+                                    item.get("IpAddress") or item.get("ipaddress") or item.get("area")
+                                    or item.get("ISP") or item.get("isp") or item.get("isptype")
+                                    or item.get("regioncode") or ""
+                                ).strip()
+                                exp_ts = ProxyPool._parse_expire_ts(
+                                    item.get("ExpireTime") or item.get("expiretime") or item.get("expire_time")
+                                )
+                                node_obj: Dict[str, Any] = {
                                     "ip": ip_val,
                                     "port": int(port_val),
                                     "city": prov_city or area_txt or "动态短效高匿节点",
-                                })
+                                }
+                                if exp_ts > 0.0:
+                                    node_obj["expire_ts"] = exp_ts
+                                fresh_nodes.append(node_obj)
                 except Exception:
                     pass
                 if not fresh_nodes:
@@ -3592,17 +3912,24 @@ class ProxyPool:
                     ProxyPool._LEDGER_API_CALLS += 1
                     ProxyPool._LEDGER_EXTRACTED_IPS += len(fresh_nodes)
                     ProxyPool._HOURLY_EXTRACT_EVENTS.append((now_ts, len(fresh_nodes)))
+                    # 自动滤除仍在全服死节点黑名单内的重复下发故障 IP
+                    clean_fresh = [
+                        n for n in fresh_nodes
+                        if not ProxyPool._is_node_dead_blacklisted(f"{n['ip']}:{n['port']}", now_ts)
+                    ]
+                    if clean_fresh:
+                        fresh_nodes = clean_fresh
                     ttl_renew = self._get_ttl_renew_seconds()
                     for n in fresh_nodes:
                         n["fetched_ts"] = now_ts
                     self._dynamic_nodes = [dict(n) for n in fresh_nodes]
                     self._cursor = random.randrange(len(fresh_nodes))
                     self._last_fetch_ts = now_ts
-                    # 关键修复：_SHARED_API_URL 存原始基准链接 base_api_url，且增量合并新鲜节点并按 TTL 自动淘汰旧节点
+                    # 关键修复：_SHARED_API_URL 存原始基准链接 base_api_url，且增量合并新鲜节点并按 TTL/ExpireTime 自动淘汰旧节点
                     merged_map: Dict[str, Dict] = {}
                     if ProxyPool._SHARED_API_URL == base_api_url:
                         for old_n in ProxyPool._SHARED_NODES:
-                            if (now_ts - float(old_n.get("fetched_ts") or ProxyPool._SHARED_FETCH_TS or 0.0)) <= ttl_renew:
+                            if ProxyPool._is_node_alive(old_n, now_ts, ttl_renew, ProxyPool._SHARED_FETCH_TS):
                                 merged_map[f"{old_n['ip']}:{old_n['port']}"] = dict(old_n)
                     for new_n in fresh_nodes:
                         merged_map[f"{new_n['ip']}:{new_n['port']}"] = dict(new_n)
@@ -3611,6 +3938,7 @@ class ProxyPool:
                         merged_list.sort(key=lambda x: float(x.get("fetched_ts") or 0.0), reverse=True)
                         merged_list = merged_list[:160]
                     ProxyPool._SHARED_NODES = merged_list
+                    ProxyPool._prune_shared_usage_locked({f"{n['ip']}:{n['port']}" for n in merged_list})
                     ProxyPool._SHARED_FETCH_TS = now_ts
                     ProxyPool._SHARED_API_URL = base_api_url
                     # 同时吸收共享池里本篇未用过的新鲜节点，最大化复用每一分钱买来的代理 IP
@@ -3896,8 +4224,14 @@ class ProxyPool:
                 for n in alive_nodes:
                     n_copy = dict(n)
                     n_copy["fetched_ts"] = now_ts
-                    merged_map[f"{n['ip']}:{n['port']}"] = n_copy
+                    nk = f"{n['ip']}:{n['port']}"
+                    merged_map[nk] = n_copy
+                    # 测活已建立真实 CONNECT 隧道（51代理按次套餐已计费），标记为已付费节点让任务优先消化榨干
+                    if ProxyPool._SHARED_GLOBAL_HITS.get(nk, 0) == 0:
+                        ProxyPool._SHARED_GLOBAL_HITS[nk] = 1
+                        ProxyPool._LEDGER_BILLED_IPS += 1
                 ProxyPool._SHARED_NODES = list(merged_map.values())
+                ProxyPool._prune_shared_usage_locked(set(merged_map.keys()))
                 ProxyPool._SHARED_FETCH_TS = now_ts
                 ProxyPool._SHARED_API_URL = cur_api
 
@@ -3934,7 +4268,15 @@ class ProxyPool:
             if p_user and p_pass:
                 token = base64.b64encode(f"{p_user}:{p_pass}".encode("utf-8")).decode("ascii")
                 auth_header = f"Proxy-Authorization: Basic {token}\\r\\n".encode("ascii")
-            sample = list(self._dynamic_nodes[: max(1, min(3, int(probe_num or 3)))])
+            # 优先拿已付费活跃节点做单节点顺序测活（命中即停），避免并行探活多触碰未扣费 IP
+            ordered_preflight = sorted(
+                list(self._dynamic_nodes),
+                key=lambda n: (
+                    0 if ProxyPool._SHARED_GLOBAL_HITS.get(f"{n['ip']}:{n['port']}", 0) > 0 else 1,
+                    float(n.get("fetched_ts") or 0.0),
+                ),
+            )
+            sample = ordered_preflight[: max(1, min(3, int(probe_num or 3)))]
 
             async def _quick_probe(node: Dict) -> bool:
                 writer = None
@@ -3962,17 +4304,22 @@ class ProxyPool:
                         except Exception:
                             pass
 
-            results = await asyncio.gather(*(_quick_probe(n) for n in sample))
-            if any(results):
-                return {
-                    "ok": True,
-                    "public_ip": self.detected_ip,
-                    "public_ips": self.detected_ips,
-                    "error": "",
-                    "alive_nodes": list(self._dynamic_nodes),
-                    "auth_407_nodes": [],
-                    "dead_nodes": [],
-                }
+            for cand_node in sample:
+                if await _quick_probe(cand_node):
+                    nk = f"{cand_node['ip']}:{cand_node['port']}"
+                    with self._lock:
+                        if ProxyPool._SHARED_GLOBAL_HITS.get(nk, 0) == 0:
+                            ProxyPool._SHARED_GLOBAL_HITS[nk] = 1
+                            ProxyPool._LEDGER_BILLED_IPS += 1
+                    return {
+                        "ok": True,
+                        "public_ip": self.detected_ip,
+                        "public_ips": self.detected_ips,
+                        "error": "",
+                        "alive_nodes": list(self._dynamic_nodes),
+                        "auth_407_nodes": [],
+                        "dead_nodes": [],
+                    }
         return await self.refresh_from_api(probe_num=probe_num)
 
     def release_proxy_hit(self, proxy_url: Optional[str]) -> None:
@@ -4010,35 +4357,136 @@ class ProxyPool:
                 if not self._dynamic_nodes:
                     self._last_fetch_ts = 0.0
 
+    def report_slow_proxy(self, proxy_url: Optional[str], latency_ms: float) -> None:
+        """记录高延迟慢节点：载页超过 6.5s 记一次慢点降权，连续满 3 次自动踢出并拉黑，压低 P95 耗时"""
+        if not proxy_url or self.is_tunnel_mode() or float(latency_ms or 0) < 6500.0:
+            return
+        m = re.search(r"(\\d{1,3}(?:\\.\\d{1,3}){3}):(\\d{2,5})", proxy_url)
+        if not m:
+            return
+        key = f"{m.group(1)}:{int(m.group(2))}"
+        should_evict = False
+        with self._lock:
+            strikes = ProxyPool._SHARED_SLOW_STRIKES.get(key, 0) + 1
+            ProxyPool._SHARED_SLOW_STRIKES[key] = strikes
+            if strikes >= self.SLOW_NODE_STRIKE_LIMIT:
+                should_evict = True
+        if should_evict:
+            self.invalidate_proxy(proxy_url)
+
     def invalidate_proxy(self, bad_proxy_url: Optional[str]) -> None:
-        """当某个短效节点发生真实隧道/407死连时从内存池剔除；隧道直连模式下网关固定不清空"""
+        """当某个短效节点发生真实隧道/超时/407死连时全服瞬间拉黑 240s，彻底杜绝多篇并发反复撞同一个死 IP"""
         if not bad_proxy_url or self.is_tunnel_mode():
             return
         m = re.search(r"(\\d{1,3}(?:\\.\\d{1,3}){3}):(\\d{2,5})", bad_proxy_url)
         if not m:
             return
         bad_ip, bad_port = m.group(1), int(m.group(2))
+        bad_key = f"{bad_ip}:{bad_port}"
+        now_ts = time.time()
         with self._lock:
-            if not self._dynamic_nodes:
-                return
-            before = len(self._dynamic_nodes)
-            self._dynamic_nodes = [
-                n for n in self._dynamic_nodes
-                if not (n.get("ip") == bad_ip and int(n.get("port", 0)) == bad_port)
-            ]
+            already_banned = ProxyPool._is_node_dead_blacklisted(bad_key, now_ts)
+            ProxyPool._GLOBAL_DEAD_NODES[bad_key] = now_ts + self.DEAD_NODE_BAN_SECONDS
+            before_local = len(self._dynamic_nodes)
+            if self._dynamic_nodes:
+                self._dynamic_nodes = [
+                    n for n in self._dynamic_nodes
+                    if not (n.get("ip") == bad_ip and int(n.get("port", 0)) == bad_port)
+                ]
+            before_shared = len(ProxyPool._SHARED_NODES)
             ProxyPool._SHARED_NODES = [
                 n for n in ProxyPool._SHARED_NODES
                 if not (n.get("ip") == bad_ip and int(n.get("port", 0)) == bad_port)
             ]
-            if len(self._dynamic_nodes) < before:
+            ProxyPool._SHARED_GLOBAL_HITS.pop(bad_key, None)
+            ProxyPool._SHARED_LAST_USED_TS.pop(bad_key, None)
+            ProxyPool._SHARED_RECENT_BURST.pop(bad_key, None)
+            ProxyPool._SHARED_SLOW_STRIKES.pop(bad_key, None)
+            if (not already_banned) and (len(self._dynamic_nodes) < before_local or len(ProxyPool._SHARED_NODES) < before_shared):
                 ProxyPool._LEDGER_HARD_EVICTS += 1
-                msg = f"♻️ 已自动剔除失效代理节点 {bad_ip}:{bad_port}（剩余可用: {len(self._dynamic_nodes)}）"
+                msg = f"♻️ 已全服拉黑失效代理节点 {bad_ip}:{bad_port} (240s禁选 · 剩余可用: {len(self._dynamic_nodes)})"
                 print(f"[ProxyPool] {msg}")
                 self._push_note(msg)
             if not self._dynamic_nodes:
                 self._last_fetch_ts = 0.0
                 if not ProxyPool._SHARED_NODES:
                     ProxyPool._SHARED_FETCH_TS = 0.0
+
+    def _absorb_paid_shared_nodes_locked(self, now_ts: float, ttl_renew: int, max_uses_per_ip: int) -> None:
+        """零成本吸收全服共享池中『已被其他帖子扣费唤醒』且本篇尚未使用的新鲜节点，杜绝重复唤醒未扣费 IP"""
+        cur_api = _extract_clean_url(self.config.get("settings", {}).get("proxy_api_url") or "")
+        if not (cur_api and ProxyPool._SHARED_API_URL == cur_api and ProxyPool._SHARED_NODES):
+            return
+        local_keys = {f"{n['ip']}:{n['port']}" for n in self._dynamic_nodes}
+        added: List[Dict] = []
+        for n in ProxyPool._SHARED_NODES:
+            if not ProxyPool._is_node_alive(n, now_ts, ttl_renew, ProxyPool._SHARED_FETCH_TS):
+                continue
+            nk = f"{n['ip']}:{n['port']}"
+            if nk in local_keys:
+                continue
+            if ProxyPool._SHARED_GLOBAL_HITS.get(nk, 0) <= 0:
+                continue
+            if max_uses_per_ip > 0 and self._node_hits.get(nk, 0) >= max_uses_per_ip:
+                continue
+            added.append(dict(n))
+            local_keys.add(nk)
+        if added:
+            random.shuffle(added)
+            self._dynamic_nodes.extend(added)
+            self._last_fetch_ts = max(
+                self._last_fetch_ts,
+                max((float(n.get("fetched_ts") or now_ts) for n in added), default=now_ts),
+            )
+
+    def _select_optimal_node_locked(self, available_nodes: List[Dict], now_ts: float) -> Dict:
+        """已付费IP优先榨干 + 慢节点降权 + 最早到期批次优先装箱调度（兼顾 1.5s 防过载散列，51按次『使用才扣费』省IP核心）"""
+        paid_nodes: List[Dict] = []
+        fresh_nodes: List[Dict] = []
+        for n in available_nodes:
+            nk = f"{n['ip']}:{n['port']}"
+            if ProxyPool._SHARED_GLOBAL_HITS.get(nk, 0) > 0:
+                paid_nodes.append(n)
+            else:
+                fresh_nodes.append(n)
+
+        win = self.MAX_BURST_PER_IP_WINDOW_SEC
+        cap = self.MAX_BURST_PER_IP_COUNT
+        cool_paid: List[Dict] = []
+        for n in paid_nodes:
+            nk = f"{n['ip']}:{n['port']}"
+            recent = [t for t in ProxyPool._SHARED_RECENT_BURST.get(nk, []) if (now_ts - t) <= win]
+            ProxyPool._SHARED_RECENT_BURST[nk] = recent
+            if len(recent) < cap:
+                cool_paid.append(n)
+
+        if cool_paid:
+            # 优先使用无慢点记录的健康节点，慢节点自动降权至兜底
+            fast_paid = [n for n in cool_paid if ProxyPool._SHARED_SLOW_STRIKES.get(f"{n['ip']}:{n['port']}", 0) == 0]
+            pick_pool = fast_paid if fast_paid else cool_paid
+            # 按 15 秒提取批次桶（或 ExpireTime 到期桶）归组，优先把最早快到期的已付费批次 100% 榨干，同桶内用随机游标防多帖撞车
+            min_bucket = min(
+                int(float(n.get("expire_ts") or n.get("fetched_ts") or 0.0) // 15.0)
+                for n in pick_pool
+            )
+            oldest_bucket = [
+                n for n in pick_pool
+                if int(float(n.get("expire_ts") or n.get("fetched_ts") or 0.0) // 15.0) == min_bucket
+            ]
+            node = oldest_bucket[self._cursor % len(oldest_bucket)]
+            self._cursor += 1
+            return node
+
+        if fresh_nodes:
+            node = fresh_nodes[self._cursor % len(fresh_nodes)]
+            self._cursor += 1
+            return node
+
+        # 所有已付费节点瞬时达到并发上限且无未唤醒新节点时，退避至最久未派发的已付费节点
+        paid_nodes.sort(key=lambda n: (ProxyPool._SHARED_SLOW_STRIKES.get(f"{n['ip']}:{n['port']}", 0), ProxyPool._SHARED_LAST_USED_TS.get(f"{n['ip']}:{n['port']}", 0.0)))
+        node = paid_nodes[0]
+        self._cursor += 1
+        return node
 
     async def get_proxy_for_account_async(
         self,
@@ -4072,12 +4520,14 @@ class ProxyPool:
 
             now_ts = time.time()
             ttl_renew = self._get_ttl_renew_seconds()
-            # 过滤掉已超过单节点 TTL 的过期节点
+            # 过滤掉已超过单节点 TTL / ExpireTime 的过期节点
             if self._dynamic_nodes:
                 self._dynamic_nodes = [
                     n for n in self._dynamic_nodes
-                    if (now_ts - float(n.get("fetched_ts") or self._last_fetch_ts or 0.0)) <= ttl_renew
+                    if ProxyPool._is_node_alive(n, now_ts, ttl_renew, self._last_fetch_ts)
                 ]
+            # 先零成本吸收同进程其他帖子已扣费唤醒的新鲜共享节点
+            self._absorb_paid_shared_nodes_locked(now_ts, ttl_renew, max_uses_per_ip)
             elapsed = now_ts - self._last_fetch_ts
 
             if max_uses_per_ip > 0 and self._dynamic_nodes:
@@ -4128,10 +4578,20 @@ class ProxyPool:
                     available_nodes = list(self._dynamic_nodes)
 
             if available_nodes:
-                node = available_nodes[self._cursor % len(available_nodes)]
-                self._cursor += 1
+                node = self._select_optimal_node_locked(available_nodes, now_ts)
                 key = f"{node['ip']}:{node['port']}"
                 self._node_hits[key] = self._node_hits.get(key, 0) + 1
+                prev_global = ProxyPool._SHARED_GLOBAL_HITS.get(key, 0)
+                ProxyPool._SHARED_GLOBAL_HITS[key] = prev_global + 1
+                if prev_global == 0:
+                    ProxyPool._LEDGER_BILLED_IPS += 1
+                ProxyPool._SHARED_LAST_USED_TS[key] = now_ts
+                burst_list = [
+                    t for t in ProxyPool._SHARED_RECENT_BURST.get(key, [])
+                    if (now_ts - t) <= self.MAX_BURST_PER_IP_WINDOW_SEC
+                ]
+                burst_list.append(now_ts)
+                ProxyPool._SHARED_RECENT_BURST[key] = burst_list
                 ProxyPool._LEDGER_ASSIGNED_HITS += 1
                 # 防并发污染：不直接原地修改共享 account dict，只记录在实例内映射表
                 acc_key = str(account.get("username") or account.get("id") or "")
@@ -7331,6 +7791,8 @@ def get_tenant_config_path(username: str) -> str:
                 "target_clicks": 100,
                 "target_likes": 20,
                 "target_comments": 10,
+                "like_interval_max": 0,
+                "like_interval_unit": "seconds",
                 "comment_interval_max": 3,
                 "comment_interval_unit": "minutes",
                 "enable_spintax_dedup": False,
@@ -7452,7 +7914,7 @@ import subprocess
 import sys
 import time
 import webbrowser
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import aiohttp
 from aiohttp import web
 from main_engine import MainEngine
@@ -7564,6 +8026,8 @@ def repair_and_load_config(path: str) -> dict:
                     "target_clicks": 100,
                     "target_likes": 20,
                     "target_comments": 10,
+                    "like_interval_max": 0,
+                    "like_interval_unit": "seconds",
                     "comment_interval_max": 3,
                     "comment_interval_unit": "minutes",
                     "enable_spintax_dedup": False,
@@ -7643,10 +8107,354 @@ def _init_jobs_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS billing_daily_tenant (
+                day TEXT NOT NULL,
+                tenant TEXT NOT NULL,
+                jobs_completed INTEGER NOT NULL DEFAULT 0,
+                reads INTEGER NOT NULL DEFAULT 0,
+                likes INTEGER NOT NULL DEFAULT 0,
+                comments INTEGER NOT NULL DEFAULT 0,
+                proxy_hits INTEGER NOT NULL DEFAULT 0,
+                est_billed_ips REAL NOT NULL DEFAULT 0.0,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (day, tenant)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS billing_daily_proxy (
+                day TEXT PRIMARY KEY,
+                api_calls INTEGER NOT NULL DEFAULT 0,
+                extracted_ips INTEGER NOT NULL DEFAULT 0,
+                billed_ips INTEGER NOT NULL DEFAULT 0,
+                assigned_hits INTEGER NOT NULL DEFAULT 0,
+                hard_evicts INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
         conn.commit()
         conn.close()
     except Exception as exc:
         print(f"[任务持久化] 初始化 jobs_state.db 提示: {exc}")
+
+
+_BILLING_LAST_PROXY_SNAP: Dict[str, int] = {
+    "api_calls": 0,
+    "extracted_ips": 0,
+    "billed_ips": 0,
+    "assigned_hits": 0,
+    "hard_evicts": 0,
+}
+
+
+def _get_proxy_ip_unit_price_rmb() -> float:
+    try:
+        cfg = load_config_cached(CONFIG_FILE)
+        val = (cfg.get("settings") or {}).get("proxy_ip_unit_price_rmb", 0.001091)
+        fval = float(val if val is not None else 0.001091)
+        if fval < 0 or fval > 10.0:
+            return 0.001091
+        return fval
+    except Exception:
+        return 0.001091
+
+
+def _flush_billing_ledger_to_db(force_day: Optional[str] = None) -> None:
+    """将当前内存中的代理提取/实扣增量与各租户任务交付增量原子累加到 jobs_state.db，重启绝不归零"""
+    try:
+        day = str(force_day or time.strftime("%Y-%m-%d"))
+        now_ts = time.time()
+        snap = ProxyPool.get_ledger_snapshot()
+        d_api = max(0, int(snap.get("api_calls") or 0) - int(_BILLING_LAST_PROXY_SNAP.get("api_calls") or 0))
+        d_ext = max(0, int(snap.get("extracted_ips") or 0) - int(_BILLING_LAST_PROXY_SNAP.get("extracted_ips") or 0))
+        d_billed = max(0, int(snap.get("billed_ips") or 0) - int(_BILLING_LAST_PROXY_SNAP.get("billed_ips") or 0))
+        d_assigned = max(0, int(snap.get("assigned_hits") or 0) - int(_BILLING_LAST_PROXY_SNAP.get("assigned_hits") or 0))
+        d_evicts = max(0, int(snap.get("hard_evicts") or 0) - int(_BILLING_LAST_PROXY_SNAP.get("hard_evicts") or 0))
+
+        _BILLING_LAST_PROXY_SNAP["api_calls"] = int(snap.get("api_calls") or 0)
+        _BILLING_LAST_PROXY_SNAP["extracted_ips"] = int(snap.get("extracted_ips") or 0)
+        _BILLING_LAST_PROXY_SNAP["billed_ips"] = int(snap.get("billed_ips") or 0)
+        _BILLING_LAST_PROXY_SNAP["assigned_hits"] = int(snap.get("assigned_hits") or 0)
+        _BILLING_LAST_PROXY_SNAP["hard_evicts"] = int(snap.get("hard_evicts") or 0)
+
+        tenant_deltas: Dict[str, Dict[str, int]] = {}
+        active_tenants: List[str] = []
+        for j in list(MULTI_JOBS.values()):
+            if not isinstance(j, dict):
+                continue
+            tname = str(j.get("tenant") or "admin").strip() or "admin"
+            if j.get("status") == "running":
+                active_tenants.append(tname)
+            eng = j.get("engine")
+            st = dict(eng.stats) if eng is not None else dict(j.get("stats") or {})
+            flushed = j.get("_billing_flushed")
+            if not isinstance(flushed, dict):
+                # 首次建立追踪游标（历史断点恢复的任务已算过旧值，仅对运行中/新创建任务记增量）
+                base_reads = int(st.get("clicks") or 0) if j.get("_restored_from_db") else 0
+                base_likes = int(st.get("likes") or 0) if j.get("_restored_from_db") else 0
+                base_comments = int(st.get("comments") or 0) if j.get("_restored_from_db") else 0
+                base_done = bool(j.get("_restored_from_db") and j.get("status") == "completed")
+                flushed = {
+                    "reads": base_reads,
+                    "likes": base_likes,
+                    "comments": base_comments,
+                    "completed_counted": base_done,
+                }
+                j["_billing_flushed"] = flushed
+            cur_r = int(st.get("clicks") or 0)
+            cur_l = int(st.get("likes") or 0)
+            cur_c = int(st.get("comments") or 0)
+            dr = max(0, cur_r - int(flushed.get("reads") or 0))
+            dl = max(0, cur_l - int(flushed.get("likes") or 0))
+            dc = max(0, cur_c - int(flushed.get("comments") or 0))
+            ddone = 0
+            if j.get("status") == "completed" and not flushed.get("completed_counted"):
+                ddone = 1
+                flushed["completed_counted"] = True
+            flushed["reads"] = max(int(flushed.get("reads") or 0), cur_r)
+            flushed["likes"] = max(int(flushed.get("likes") or 0), cur_l)
+            flushed["comments"] = max(int(flushed.get("comments") or 0), cur_c)
+            if dr or dl or dc or ddone:
+                td = tenant_deltas.setdefault(tname, {"jobs": 0, "reads": 0, "likes": 0, "comments": 0})
+                td["jobs"] += ddone
+                td["reads"] += dr
+                td["likes"] += dl
+                td["comments"] += dc
+
+        if not (d_api or d_ext or d_billed or d_assigned or d_evicts or tenant_deltas):
+            return
+
+        # 按本次增量动作权重（阅读+点赞+评论）将全服实扣 IP 精准分摊到各租户
+        tenant_alloc_ips: Dict[str, float] = {}
+        if d_billed > 0:
+            total_w = sum(
+                (v["reads"] + v["likes"] + v["comments"]) for v in tenant_deltas.values()
+            )
+            if total_w > 0:
+                for tn, v in tenant_deltas.items():
+                    w = v["reads"] + v["likes"] + v["comments"]
+                    if w > 0:
+                        tenant_alloc_ips[tn] = round(d_billed * (w / float(total_w)), 3)
+            elif active_tenants:
+                share = round(d_billed / float(len(active_tenants)), 3)
+                for tn in active_tenants:
+                    tenant_alloc_ips[tn] = round(tenant_alloc_ips.get(tn, 0.0) + share, 3)
+                    tenant_deltas.setdefault(tn, {"jobs": 0, "reads": 0, "likes": 0, "comments": 0})
+            else:
+                tenant_alloc_ips["admin"] = float(d_billed)
+                tenant_deltas.setdefault("admin", {"jobs": 0, "reads": 0, "likes": 0, "comments": 0})
+
+        conn = sqlite3.connect(JOBS_DB_FILE, timeout=5.0)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        if d_api or d_ext or d_billed or d_assigned or d_evicts:
+            conn.execute(
+                """
+                INSERT INTO billing_daily_proxy (day, api_calls, extracted_ips, billed_ips, assigned_hits, hard_evicts, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(day) DO UPDATE SET
+                    api_calls = api_calls + excluded.api_calls,
+                    extracted_ips = extracted_ips + excluded.extracted_ips,
+                    billed_ips = billed_ips + excluded.billed_ips,
+                    assigned_hits = assigned_hits + excluded.assigned_hits,
+                    hard_evicts = hard_evicts + excluded.hard_evicts,
+                    updated_at = excluded.updated_at
+                """,
+                (day, d_api, d_ext, d_billed, d_assigned, d_evicts, now_ts),
+            )
+        for tn, v in tenant_deltas.items():
+            alloc_ip = float(tenant_alloc_ips.get(tn, 0.0))
+            hits_delta = v["reads"] + v["likes"] + v["comments"]
+            conn.execute(
+                """
+                INSERT INTO billing_daily_tenant (day, tenant, jobs_completed, reads, likes, comments, proxy_hits, est_billed_ips, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(day, tenant) DO UPDATE SET
+                    jobs_completed = jobs_completed + excluded.jobs_completed,
+                    reads = reads + excluded.reads,
+                    likes = likes + excluded.likes,
+                    comments = comments + excluded.comments,
+                    proxy_hits = proxy_hits + excluded.proxy_hits,
+                    est_billed_ips = est_billed_ips + excluded.est_billed_ips,
+                    updated_at = excluded.updated_at
+                """,
+                (day, tn, v["jobs"], v["reads"], v["likes"], v["comments"], hits_delta, alloc_ip, now_ts),
+            )
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
+def _build_billing_summary(days: int = 30) -> dict:
+    _init_jobs_db()
+    _flush_billing_ledger_to_db()
+    win_days = max(1, min(365, int(days or 30)))
+    now_ts = time.time()
+    today_str = time.strftime("%Y-%m-%d", time.localtime(now_ts))
+    cutoff_str = time.strftime("%Y-%m-%d", time.localtime(now_ts - (win_days - 1) * 86400))
+    unit_per_ip = _get_proxy_ip_unit_price_rmb()
+    unit_per_1k = round(unit_per_ip * 1000.0, 2)
+
+    display_map: Dict[str, str] = {"admin": "管理员 (admin)"}
+    try:
+        store = load_tenants_store()
+        for t in (store.get("tenants") or []):
+            if isinstance(t, dict) and t.get("username"):
+                display_map[str(t["username"])] = str(t.get("display_name") or t["username"])
+    except Exception:
+        pass
+
+    day_map: Dict[str, Dict[str, Any]] = {}
+    tenant_map: Dict[str, Dict[str, Any]] = {}
+    try:
+        conn = sqlite3.connect(JOBS_DB_FILE, timeout=5.0)
+        p_rows = conn.execute(
+            "SELECT day, api_calls, extracted_ips, billed_ips, assigned_hits, hard_evicts FROM billing_daily_proxy WHERE day >= ? ORDER BY day DESC",
+            (cutoff_str,),
+        ).fetchall()
+        t_rows = conn.execute(
+            "SELECT day, tenant, jobs_completed, reads, likes, comments, proxy_hits, est_billed_ips FROM billing_daily_tenant WHERE day >= ? ORDER BY day DESC",
+            (cutoff_str,),
+        ).fetchall()
+        conn.close()
+    except Exception:
+        p_rows = []
+        t_rows = []
+
+    def _ensure_day(d_key: str) -> Dict[str, Any]:
+        rec = day_map.get(d_key)
+        if rec is None:
+            rec = {
+                "day": d_key,
+                "jobs_completed": 0,
+                "reads": 0,
+                "likes": 0,
+                "comments": 0,
+                "extracted_ips": 0,
+                "billed_ips": 0,
+                "assigned_hits": 0,
+                "hard_evicts": 0,
+                "est_tenant_ips": 0.0,
+            }
+            day_map[d_key] = rec
+        return rec
+
+    for d_key, api_c, ext_i, bill_i, ass_h, ev_c in p_rows:
+        rec = _ensure_day(str(d_key))
+        rec["extracted_ips"] += int(ext_i or 0)
+        rec["billed_ips"] += int(bill_i or 0)
+        rec["assigned_hits"] += int(ass_h or 0)
+        rec["hard_evicts"] += int(ev_c or 0)
+
+    for d_key, tn, jc, rd, lk, cm, ph, est_ip in t_rows:
+        rec = _ensure_day(str(d_key))
+        rec["jobs_completed"] += int(jc or 0)
+        rec["reads"] += int(rd or 0)
+        rec["likes"] += int(lk or 0)
+        rec["comments"] += int(cm or 0)
+        rec["est_tenant_ips"] += float(est_ip or 0.0)
+
+        t_key = str(tn or "admin")
+        t_rec = tenant_map.setdefault(
+            t_key,
+            {"jobs_completed": 0, "reads": 0, "likes": 0, "comments": 0, "est_billed_ips": 0.0},
+        )
+        t_rec["jobs_completed"] += int(jc or 0)
+        t_rec["reads"] += int(rd or 0)
+        t_rec["likes"] += int(lk or 0)
+        t_rec["comments"] += int(cm or 0)
+        t_rec["est_billed_ips"] += float(est_ip or 0.0)
+
+    by_day: List[Dict[str, Any]] = []
+    for d_key in sorted(day_map.keys(), reverse=True):
+        v = day_map[d_key]
+        eff_billed = int(v["billed_ips"]) if int(v["billed_ips"]) > 0 else int(round(v["est_tenant_ips"]))
+        eff_assigned = int(v["assigned_hits"]) if int(v["assigned_hits"]) > 0 else (v["reads"] + v["likes"] + v["comments"])
+        reuse = round(eff_assigned / max(1, eff_billed), 2) if eff_billed > 0 else 1.0
+        cost = round(eff_billed * unit_per_ip, 2)
+        by_day.append({
+            "day": d_key,
+            "jobs_completed": v["jobs_completed"],
+            "reads": v["reads"],
+            "likes": v["likes"],
+            "comments": v["comments"],
+            "extracted_ips": v["extracted_ips"],
+            "billed_ips": eff_billed,
+            "assigned_hits": eff_assigned,
+            "hard_evicts": v["hard_evicts"],
+            "reuse_ratio": reuse,
+            "cost_rmb": cost,
+        })
+
+    by_tenant: List[Dict[str, Any]] = []
+    for t_key, v in tenant_map.items():
+        est_ips = int(round(v["est_billed_ips"]))
+        cost = round(est_ips * unit_per_ip, 2)
+        eff_jobs = v["jobs_completed"] if v["jobs_completed"] > 0 else (max(1, round(v["reads"] / 1000.0)) if v["reads"] > 0 else 0)
+        by_tenant.append({
+            "tenant": t_key,
+            "display_name": display_map.get(t_key, t_key),
+            "jobs_completed": v["jobs_completed"],
+            "reads": v["reads"],
+            "likes": v["likes"],
+            "comments": v["comments"],
+            "est_billed_ips": est_ips,
+            "cost_rmb": cost,
+            "avg_cost_per_job_rmb": round(cost / eff_jobs, 2) if eff_jobs > 0 else 0.0,
+        })
+    by_tenant.sort(key=lambda x: (x["cost_rmb"], x["reads"]), reverse=True)
+
+    today_row = next((x for x in by_day if x["day"] == today_str), None)
+    if today_row is None:
+        today_row = {
+            "day": today_str,
+            "jobs_completed": 0,
+            "reads": 0,
+            "likes": 0,
+            "comments": 0,
+            "extracted_ips": 0,
+            "billed_ips": 0,
+            "reuse_ratio": 1.0,
+            "cost_rmb": 0.0,
+        }
+
+    sum_jobs = sum(d["jobs_completed"] for d in by_day)
+    sum_reads = sum(d["reads"] for d in by_day)
+    sum_likes = sum(d["likes"] for d in by_day)
+    sum_comments = sum(d["comments"] for d in by_day)
+    sum_ext = sum(d["extracted_ips"] for d in by_day)
+    sum_billed = sum(d["billed_ips"] for d in by_day)
+    sum_assigned = sum(d["assigned_hits"] for d in by_day)
+    total_cost = round(sum_billed * unit_per_ip, 2)
+    active_days = sum(1 for d in by_day if d["reads"] > 0 or d["billed_ips"] > 0 or d["jobs_completed"] > 0)
+    proj_30d = round((total_cost / active_days) * 30.0, 2) if active_days > 0 else 0.0
+    eff_jobs_total = sum_jobs if sum_jobs > 0 else (max(1, round(sum_reads / 1000.0)) if sum_reads > 0 else 0)
+
+    return {
+        "days_window": win_days,
+        "unit_price_per_ip_rmb": unit_per_ip,
+        "unit_price_per_1k_rmb": unit_per_1k,
+        "today": today_row,
+        "period_total": {
+            "active_days": active_days,
+            "jobs_completed": sum_jobs,
+            "reads": sum_reads,
+            "likes": sum_likes,
+            "comments": sum_comments,
+            "extracted_ips": sum_ext,
+            "billed_ips": sum_billed,
+            "reuse_ratio": round(sum_assigned / max(1, sum_billed), 2) if sum_billed > 0 else 1.0,
+            "cost_rmb": total_cost,
+            "avg_cost_per_job_rmb": round(total_cost / eff_jobs_total, 2) if eff_jobs_total > 0 else 0.0,
+            "projected_30d_rmb": proj_30d,
+        },
+        "by_day": by_day,
+        "by_tenant": by_tenant,
+    }
 
 
 def _persist_job_to_db(job: dict) -> None:
@@ -7668,9 +8476,12 @@ def _persist_job_to_db(job: dict) -> None:
             "target_clicks": int(job.get("target_clicks") or 100),
             "target_likes": int(job.get("target_likes") or 20),
             "target_comments": int(job.get("target_comments") or 10),
+            "like_interval_max": float(job.get("like_interval_max") or 0),
+            "like_interval_unit": str(job.get("like_interval_unit") or "seconds"),
             "pacing_mode": str(job.get("pacing_mode") or "fast"),
             "pacing_duration_minutes": int(job.get("pacing_duration_minutes") or 60),
             "scheduled_start_at": str(job.get("scheduled_start_at") or ""),
+            "scheduled_start_ts": float(job.get("scheduled_start_ts") or 0),
             "task_override": dict(job.get("task_override") or {}),
             "status": job.get("status", "pending"),
             "created_at": job.get("created_at", ""),
@@ -7732,9 +8543,12 @@ def _restore_jobs_from_db() -> None:
                 "target_clicks": int(p.get("target_clicks") or 100),
                 "target_likes": int(p.get("target_likes") or 20),
                 "target_comments": int(p.get("target_comments") or 10),
+                "like_interval_max": float(p.get("like_interval_max") or 0),
+                "like_interval_unit": str(p.get("like_interval_unit") or "seconds"),
                 "pacing_mode": str(p.get("pacing_mode") or "fast"),
                 "pacing_duration_minutes": int(p.get("pacing_duration_minutes") or 60),
                 "scheduled_start_at": str(p.get("scheduled_start_at") or ""),
+                "scheduled_start_ts": float(p.get("scheduled_start_ts") or 0),
                 "task_override": dict(p.get("task_override") or {}),
                 "status": st_val,
                 "created_at": str(p.get("created_at") or ""),
@@ -7742,6 +8556,7 @@ def _restore_jobs_from_db() -> None:
                 "stats": dict(p.get("stats") or {}),
                 "logs": logs[-120:],
                 "task": None,
+                "_restored_from_db": True,
             }
             MULTI_JOBS[job["id"]] = job
             if job["id"] not in JOB_ORDER:
@@ -7960,6 +8775,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
     <div class="aux-bar">
       <button class="btn" id="btnTenantAdmin" style="display:none; background:linear-gradient(135deg,#FF6A1A,#DC2626); border-color:rgba(255,138,61,0.6);" onclick="openTenantModal()">👥 租户月卡管理</button>
+      <button class="btn btn-aux" id="btnBillingModal" style="display:none; border-color:rgba(255,138,61,0.45); color:#FDBA74;" onclick="openBillingModal()">📊 账单统计</button>
       <button class="btn btn-aux" id="btnHealthCheck" style="background:rgba(16,185,129,0.16);border-color:rgba(52,211,153,0.45);color:#6EE7B7;" onclick="runAccountHealthCheck(true)">🩺 账号体检</button>
       <button class="btn btn-aux" id="btnToggleSetupCard" onclick="toggleSetupSection()">⚙️ 代理与账号设置</button>
       <button class="btn btn-aux" id="btnTgConfig" style="border-color:rgba(245,199,126,0.35); color:#F5C77E;" onclick="openTgConfigModal()">✈️ Telegram战报</button>
@@ -8081,7 +8897,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div>
         <label style="color:#93C5FD;">IP 续期周期</label>
         <select id="proxyTtlSelect">
-          <option value="110">110秒 (3分钟套餐)</option>
+          <option value="145">145秒 (3分钟深度榨干·最省IP)</option>
+          <option value="110">110秒 (3分钟稳妥档)</option>
           <option value="75">75秒 (2分钟套餐)</option>
           <option value="35">35秒 (1分钟套餐)</option>
         </select>
@@ -8110,11 +8927,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
     <div class="admin-only" style="margin-top:8px; padding:8px 10px; background:#09090B; border:1px solid #27272A; border-radius:8px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
       <div style="font-size:11px; color:#D4D4D8; line-height:1.5;">
-        <strong style="color:#6EE7B7;">套餐省流黄金组合</strong> · 流量套餐请选「直连池(1倍扣流) + 固定1~3分钟(0最低流量低消)」，已开启非埋点 PNG/SVG 大图全拦截（单次真阅读≈150KB） · 按次套餐优选「直连池 + 1~2分钟(使用才扣费)」
+        <strong style="color:#6EE7B7;">套餐省流黄金组合</strong> · 按次积分首选「直连池 + 固定3分钟(0.0012积分) + 续期145秒」，已开启『已付费IP优先榨干』装箱调度（未触碰IP零扣费） · 流量套餐已升级非埋点大图全拦截 + 东财CDN版本号JS零流量缓存
       </div>
       <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
         <span style="font-size:11px; color:#A1A1AA;">每小时提取硬熔断</span>
-        <input id="maxHourlyIpInput" type="number" min="0" max="50000" value="1800" style="width:78px; padding:4px 6px; text-align:right; font-family:monospace;" />
+        <input id="maxHourlyIpInput" type="number" min="0" max="50000" value="6000" style="width:78px; padding:4px 6px; text-align:right; font-family:monospace;" />
         <span style="font-size:11px; color:#71717A; font-family:monospace;">IP/h</span>
         <button type="button" class="mini-btn" style="color:#6EE7B7; border-color:rgba(52,211,153,0.4);" onclick="resetProxyBudgetBreaker()">重置熔断</button>
       </div>
@@ -8345,14 +9162,29 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <span style="font-size:13px; font-weight:700; color:#6EE7B7;">③ 点赞数量</span>
             <label class="chk-row" style="margin-bottom:0;"><input type="checkbox" id="chkModeLike" checked onchange="syncPresetButtons(); updateJobPrediction();" /> 启用</label>
           </div>
-          <label>目标点赞</label>
-          <input id="targetLikesInput" type="number" min="1" oninput="updateGlobalLoadPanel(); updateJobPrediction();" />
+          <div style="display:grid; grid-template-columns:0.8fr 1.2fr; gap:8px;">
+            <div>
+              <label>目标点赞</label>
+              <input id="targetLikesInput" type="number" min="1" oninput="updateGlobalLoadPanel(); updateJobPrediction();" />
+            </div>
+            <div>
+              <label>随机间隔 (&lt;=)</label>
+              <div style="display:flex; gap:5px;">
+                <input id="likeIntervalMaxInput" type="number" min="0" step="1" placeholder="0=无间隔" style="width:54%;" />
+                <select id="likeIntervalUnitSelect" style="width:46%;">
+                  <option value="seconds">秒</option>
+                  <option value="minutes">分</option>
+                </select>
+              </div>
+            </div>
+          </div>
           <div class="chip-row">
             <button type="button" class="chip-num" onclick="setQuickTarget('targetLikesInput', 10)">10</button>
             <button type="button" class="chip-num" onclick="setQuickTarget('targetLikesInput', 20)">20</button>
             <button type="button" class="chip-num" onclick="setQuickTarget('targetLikesInput', 50)">50</button>
             <button type="button" class="chip-num" onclick="setQuickTarget('targetLikesInput', 100)">100</button>
           </div>
+          <div style="font-size:10.5px; color:#8A7B76; margin-top:5px;">0=极速不间隔 · 与阅读/评论同步并发执行</div>
         </div>
       </div>
 
@@ -8453,7 +9285,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <button type="button" class="chip-num" onclick="applyGuiSchedulePreset('plus30')">+30分</button>
           <button type="button" class="chip-num" onclick="applyGuiSchedulePreset('plus60')">+1小时</button>
           <button type="button" class="chip-num" onclick="applyGuiSchedulePreset('tomorrow0915')">明早09:15</button>
-          <input id="scheduledStartInput" type="datetime-local" onchange="updateSchedulePreview()" style="width:auto; padding:4px 6px; font-size:11px; margin-left:auto;" />
+          <input id="scheduledStartInput" type="datetime-local" onchange="updateSchedulePreview()" oninput="updateSchedulePreview()" style="width:auto; padding:4px 6px; font-size:11px; margin-left:auto;" />
         </div>
       </div>
     </div>
@@ -8535,12 +9367,90 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="stat-box"><div style="font-size:11px;color:#A1A1AA;">自动换号</div><div class="stat-val" id="stCaptcha" style="color:#FBBF24;">0</div></div>
     </div>
     <div class="admin-only" id="proxyLedgerStrip" style="margin:8px 0 10px 0; padding:7px 10px; border-radius:8px; border:1px solid #27272A; background:#09090B; font-size:11px; font-family:Consolas,monospace; color:#D4D4D8; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
-      <span id="proxyLedgerMetrics">代理账本 · 提取 0 IP · 跨帖分配 0 次 (复用 1.00x) · 本篇跳过保留 0 · 省流拦截大图 0 / 静态缓存 0</span>
-      <span id="proxyLedgerBudget" style="color:#6EE7B7;">小时熔断余量 0 / 1800 IP</span>
+      <span id="proxyLedgerMetrics">代理账本 · 提取 0 / 实扣 0 IP · 跨帖分配 0 次 (实扣复用 1.00x) · 全服拉黑死节点 0 · 省流拦截大图 0 / 静态缓存 0</span>
+      <span style="display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap;">
+        <span id="proxyLedgerBudget" style="color:#6EE7B7;">小时熔断余量 0 / 6000 IP</span>
+        <button type="button" id="btnInlineResetBreaker" class="mini-btn" style="display:none; color:#FCA5A5; border-color:rgba(248,113,113,0.5); background:rgba(220,38,38,0.16); padding:2px 8px;" onclick="resetProxyBudgetBreaker()">⚡ 重置熔断</button>
+        <button type="button" id="btnInlineBilling" class="mini-btn" style="color:#FDBA74; border-color:rgba(255,138,61,0.4); background:rgba(255,106,26,0.12); padding:2px 8px;" onclick="openBillingModal()">📊 历史账单</button>
+      </span>
     </div>
     <div id="logBoxContainer">
       <label>执行明细 (<span id="focusedJobHint">点击任务行「日志」可切换</span>)</label>
       <pre id="logBox" style="background:#050507;color:#E4E4E7;border:1px solid rgba(255,255,255,0.08);padding:10px;border-radius:10px;height:185px;overflow:auto;font-size:12px;line-height:1.5;white-space:pre-wrap;">就绪，待添加任务...</pre>
+    </div>
+  </div>
+</div>
+
+<!-- 管理员专用：按天 / 按租户持久化用量与成本账单弹窗 -->
+<div class="modal-bg" id="billingModal">
+  <div class="modal-box" style="max-width:860px; border-color:rgba(255,106,26,0.32);">
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+      <div>
+        <h2 style="font-size:16px; color:#fff; margin:0;">📊 按天 / 按租户持久化账单与成本核算</h2>
+        <div style="font-size:11px; color:#A89A95; margin-top:2px;">已落盘至 jobs_state.db（重启不归零）· 按各租户真实交付量权重分摊全服实扣 IP</div>
+      </div>
+      <button class="mini-btn" onclick="closeBillingModal()">✕ 关闭</button>
+    </div>
+    <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; padding:10px 12px; border-radius:10px; background:#0A0708; border:1px solid rgba(255,106,26,0.18);">
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:12px;">
+        <span style="color:#A89A95;">每 1,000 IP 单价 (元)</span>
+        <input id="billingPrice1kInput" type="number" step="0.01" min="0" max="1000" value="1.09" style="width:82px; padding:4px 8px; text-align:right; font-family:Consolas,monospace;" />
+        <button type="button" class="mini-btn" style="background:linear-gradient(135deg,#FF6A1A,#DC2626); border-color:rgba(255,138,61,0.6); color:#fff; font-weight:700;" onclick="saveBillingUnitPrice()">保存单价</button>
+        <span id="billingPriceSavedHint" style="font-size:11px; color:#6EE7B7;"></span>
+      </div>
+      <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+        <button type="button" class="chip-num" id="bWin7" onclick="loadBillingSummary(7)">近 7 天</button>
+        <button type="button" class="chip-num active" id="bWin30" onclick="loadBillingSummary(30)">近 30 天</button>
+        <button type="button" class="chip-num" id="bWin90" onclick="loadBillingSummary(90)">近 90 天</button>
+        <button type="button" class="mini-btn" onclick="loadBillingSummary(billingCurrentDays)">↻ 刷新</button>
+        <button type="button" class="mini-btn" style="color:#6EE7B7; border-color:rgba(52,211,153,0.4);" onclick="exportBillingCsv()">⬇ 导出 CSV</button>
+      </div>
+    </div>
+    <div style="display:grid; grid-template-columns:repeat(4, 1fr); gap:8px;">
+      <div style="background:#0A0708; border:1px solid rgba(255,106,26,0.16); border-radius:10px; padding:10px 12px;">
+        <div style="font-size:11px; color:#A89A95;">今日预估花费</div>
+        <div id="bKpiTodayCost" style="font-size:20px; font-weight:700; font-family:Consolas,monospace; color:#FF8A3D;">¥0.00</div>
+        <div id="bKpiTodaySub" style="font-size:11px; color:#71717A; font-family:Consolas,monospace; margin-top:2px;">0 篇 · 0 阅读</div>
+      </div>
+      <div style="background:#0A0708; border:1px solid rgba(255,106,26,0.16); border-radius:10px; padding:10px 12px;">
+        <div style="font-size:11px; color:#A89A95;">今日实扣 IP / 复用</div>
+        <div id="bKpiTodayIps" style="font-size:20px; font-weight:700; font-family:Consolas,monospace; color:#34D399;">0 IP</div>
+        <div id="bKpiTodayReuse" style="font-size:11px; color:#71717A; font-family:Consolas,monospace; margin-top:2px;">复用 1.00x</div>
+      </div>
+      <div style="background:#0A0708; border:1px solid rgba(255,106,26,0.16); border-radius:10px; padding:10px 12px;">
+        <div style="font-size:11px; color:#A89A95;" id="bKpiPeriodTitle">近 30 天累计花费</div>
+        <div id="bKpiPeriodCost" style="font-size:20px; font-weight:700; font-family:Consolas,monospace; color:#fff;">¥0.00</div>
+        <div id="bKpiPeriodSub" style="font-size:11px; color:#71717A; font-family:Consolas,monospace; margin-top:2px;">实扣 0 IP · 均价 ¥0.00/篇</div>
+      </div>
+      <div style="background:#0A0708; border:1px solid rgba(255,106,26,0.16); border-radius:10px; padding:10px 12px;">
+        <div style="font-size:11px; color:#A89A95;">按日均推算月成本</div>
+        <div id="bKpiProj30" style="font-size:20px; font-weight:700; font-family:Consolas,monospace; color:#FCD34D;">¥0.00</div>
+        <div id="bKpiActiveDays" style="font-size:11px; color:#71717A; font-family:Consolas,monospace; margin-top:2px;">活跃 0 天</div>
+      </div>
+    </div>
+    <div style="display:flex; gap:6px; align-items:center;">
+      <button type="button" class="chip-num active" id="bTabTenant" onclick="switchBillingTab('tenant')">👥 按租户核算（对账定价）</button>
+      <button type="button" class="chip-num" id="bTabDay" onclick="switchBillingTab('day')">📅 按天走势明细</button>
+    </div>
+    <div id="billingTenantWrap" style="max-height:290px; overflow:auto; border:1px solid rgba(255,255,255,0.1); border-radius:10px; background:#09090B;">
+      <table class="job-table" style="margin:0;">
+        <thead>
+          <tr><th>租户 / 备注</th><th>完成篇数</th><th>阅读 / 点赞 / 评论</th><th>分摊实扣 IP</th><th>单篇均价</th><th>预估成本</th></tr>
+        </thead>
+        <tbody id="billingTenantBody">
+          <tr><td colspan="6" style="text-align:center; color:#71717A; padding:18px;">加载中...</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div id="billingDayWrap" style="display:none; max-height:290px; overflow:auto; border:1px solid rgba(255,255,255,0.1); border-radius:10px; background:#09090B;">
+      <table class="job-table" style="margin:0;">
+        <thead>
+          <tr><th>日期</th><th>完成篇数</th><th>阅读 / 点赞 / 评论</th><th>提取 / 实扣 IP</th><th>复用倍率</th><th>当日成本</th></tr>
+        </thead>
+        <tbody id="billingDayBody">
+          <tr><td colspan="6" style="text-align:center; color:#71717A; padding:18px;">加载中...</td></tr>
+        </tbody>
+      </table>
     </div>
   </div>
 </div>
@@ -8736,10 +9646,10 @@ function computeGuiAutoAllocation(overridePosts) {
     ? Math.max(8, Math.min(120, cpu * 12, Math.floor(ram * 25), Math.floor(bw * 1.4)))
     : Math.max(2, Math.min(60, Math.floor(cpu * 3.5), Math.floor(Math.max(4, ram - 3) * 2.2), Math.floor(bw * 0.62)));
   var apiUrl = String((document.getElementById('proxyApiInput') || {}).value || '').trim();
-  var isTunnel = Boolean(apiUrl && (/^(?:tunnel|socks5):\\/\\//i.test(apiUrl) || (apiUrl.indexOf('?') === -1 && !/\\/(?:getip|get|white|api|fetch|extract)\\b/i.test(apiUrl) && !/api\\.tianqiip\\.com|share\\.proxy\\.qg\\.net/i.test(apiUrl) && /\\.[a-z0-9]{2,}:\\d{2,5}(?:\\/|$)/i.test(apiUrl))));
+  var isTunnel = Boolean(apiUrl && (/^(?:tunnel|socks5):\\/\\//i.test(apiUrl) || (apiUrl.indexOf('?') === -1 && !/\\/(?:getip|getapi2|get|white|api|fetch|extract)\\b/i.test(apiUrl) && !/api\\.tianqiip\\.com|share\\.proxy\\.qg\\.net|51daili\\.com/i.test(apiUrl) && /\\.[a-z0-9]{2,}:\\d{2,5}(?:\\/|$)/i.test(apiUrl))));
   var billingMode = isTenant
     ? (platformAutoState.proxy_billing_mode || 'fixed_qps_tunnel')
-    : (isTunnel ? 'fixed_qps_tunnel' : (apiUrl && (apiUrl.indexOf('?') !== -1 || /getip|51proxy|tianqiip/i.test(apiUrl)) ? 'extraction_api' : (qps > 30 ? 'extraction_api' : 'fixed_qps_tunnel')));
+    : (isTunnel ? 'fixed_qps_tunnel' : (apiUrl && (apiUrl.indexOf('?') !== -1 || /getip|getapi2|51daili|51proxy|tianqiip/i.test(apiUrl)) ? 'extraction_api' : (qps > 30 ? 'extraction_api' : 'fixed_qps_tunnel')));
   var qpsCap = readEngine === 'http' ? Math.max(1, qps) : Math.max(1, Math.floor(qps * 0.7));
   var safeSlots = billingMode === 'extraction_api' ? hwCap : Math.max(1, Math.min(hwCap, qpsCap));
 
@@ -8942,8 +9852,19 @@ function renderJobsTable(jobs) {
     if (j.pacing_mode === 'smooth') {
       extraTags += ' <span style="font-size:10px;padding:1px 5px;border-radius:4px;border:1px solid rgba(245,199,126,0.35);color:#F5C77E;background:rgba(245,199,126,0.08);">匀速' + (j.pacing_duration_minutes || 60) + '分</span>';
     }
-    if (j.status === 'pending' && j.scheduled_start_at) {
-      extraTags += ' <span style="font-size:10px;padding:1px 5px;border-radius:4px;border:1px solid rgba(255,106,26,0.35);color:#FDBA74;background:rgba(255,106,26,0.12);">⏰ ' + escapeHtml(String(j.scheduled_start_at).replace('T', ' ').slice(5, 16)) + '</span>';
+    if ((j.modes || []).indexOf('like') !== -1 && Number(j.like_interval_max || 0) > 0) {
+      var lUnitCn = j.like_interval_unit === 'minutes' ? '分' : '秒';
+      extraTags += ' <span style="font-size:10px;padding:1px 5px;border-radius:4px;border:1px solid rgba(16,185,129,0.35);color:#6EE7B7;background:rgba(16,185,129,0.10);">赞间隔≤' + j.like_interval_max + lUnitCn + '</span>';
+    }
+    if (j.status === 'pending' && (j.scheduled_start_at || Number(j.scheduled_start_ts || 0) > 0)) {
+      var remSec = Number(j.scheduled_remaining_sec || 0);
+      var remTxt = '';
+      if (remSec > 0) {
+        var rMin = Math.ceil(remSec / 60);
+        remTxt = rMin >= 60 ? (' · 约' + Math.floor(rMin / 60) + '小时' + (rMin % 60 > 0 ? (rMin % 60) + '分' : '') + '后') : (' · 约' + rMin + '分后');
+      }
+      var schedDisp = j.scheduled_start_at ? String(j.scheduled_start_at).replace('T', ' ').slice(5, 16) : '定时待跑';
+      extraTags += ' <span style="font-size:10px;padding:1px 5px;border-radius:4px;border:1px solid rgba(255,106,26,0.35);color:#FDBA74;background:rgba(255,106,26,0.12);">⏰ ' + escapeHtml(schedDisp + remTxt) + '</span>';
     }
     return '<tr>' +
       '<td><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"><strong style="font-family:monospace;color:#FF8A3D;">' + escapeHtml(j.id) + '</strong><span style="color:#F5E8E4;font-weight:600;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + escapeHtml(titleTxt) + '">' + escapeHtml(titleTxt) + '</span><a href="' + escapeHtml(cleanHref) + '" target="_blank" rel="noopener noreferrer" style="color:#A89A95;font-size:11px;text-decoration:none;">原文↗</a>' + extraTags + '</div><div style="color:#8A7B76;font-size:11px;font-family:monospace;">…' + escapeHtml(String(j.url_id || j.url).slice(-10)) + ' · ' + escapeHtml(j.created_at || '') + '</div></td>' +
@@ -8987,7 +9908,19 @@ async function controlJob(jobId, action) {
         remove: '🗑 已移除该任务',
         clear_completed: '🧹 已清理已完结任务'
       };
-      showToast(actMsg[action] || '✅ 操作已执行', action === 'stop' || action === 'stop_all');
+      if (action === 'start_all_pending') {
+        var startedN = Number(data.started || 0);
+        var skippedSched = Number(data.skipped_scheduled || 0);
+        if (startedN === 0 && skippedSched > 0) {
+          showToast('⏰ 当前 ' + skippedSched + ' 个待跑任务均为未到点的定时预约，已保护跳过（需提前启动请点单条右侧「开始」）', true);
+        } else if (skippedSched > 0) {
+          showToast('🚀 已启动 ' + startedN + ' 个待跑任务（保留 ' + skippedSched + ' 个未到点定时任务）', false);
+        } else {
+          showToast('🚀 已批量启动 ' + startedN + ' 个待跑任务', false);
+        }
+      } else {
+        showToast(actMsg[action] || '✅ 操作已执行', action === 'stop' || action === 'stop_all');
+      }
     }
   } catch (e) {
     showToast('❌ 操作请求异常: ' + e, true);
@@ -9023,7 +9956,7 @@ async function loadConfig() {
   var pqEl = document.getElementById('proxyQpsInput');
   if (pqEl) pqEl.value = String(platformAutoState.proxy_qps_limit);
   var mhEl = document.getElementById('maxHourlyIpInput');
-  if (mhEl) mhEl.value = String(settings.max_hourly_proxy_ips !== undefined ? settings.max_hourly_proxy_ips : 1800);
+  if (mhEl) mhEl.value = String(settings.max_hourly_proxy_ips !== undefined ? settings.max_hourly_proxy_ips : 6000);
   var hcEl = document.getElementById('hostCpuInput');
   if (hcEl) hcEl.value = String(platformAutoState.host_cpu_cores);
   var hrEl = document.getElementById('hostRamInput');
@@ -9040,6 +9973,10 @@ async function loadConfig() {
   if (cpTok) cpTok.value = settings.captcha_api_token || '';
   document.getElementById('targetClicksInput').value = task.target_clicks !== undefined ? task.target_clicks : 100;
   document.getElementById('targetLikesInput').value = task.target_likes !== undefined ? task.target_likes : 20;
+  var liMaxEl = document.getElementById('likeIntervalMaxInput');
+  if (liMaxEl) liMaxEl.value = task.like_interval_max !== undefined ? task.like_interval_max : 0;
+  var liUnitEl = document.getElementById('likeIntervalUnitSelect');
+  if (liUnitEl) liUnitEl.value = task.like_interval_unit === 'minutes' ? 'minutes' : 'seconds';
   document.getElementById('targetCommentsInput').value = task.target_comments !== undefined ? task.target_comments : 10;
   document.getElementById('commentIntervalMaxInput').value = task.comment_interval_max !== undefined ? task.comment_interval_max : 3;
   document.getElementById('commentIntervalUnitSelect').value = task.comment_interval_unit === 'seconds' ? 'seconds' : 'minutes';
@@ -9104,8 +10041,8 @@ async function saveConfig(forcedMode) {
   var mhInp = document.getElementById('maxHourlyIpInput');
   if (mhInp) {
     var rawMh = mhInp.value.trim();
-    var parsedMh = rawMh === '' ? 1800 : parseInt(rawMh, 10);
-    cfg.settings.max_hourly_proxy_ips = isNaN(parsedMh) || parsedMh < 0 ? 1800 : Math.min(50000, parsedMh);
+    var parsedMh = rawMh === '' ? 6000 : parseInt(rawMh, 10);
+    cfg.settings.max_hourly_proxy_ips = isNaN(parsedMh) || parsedMh < 0 ? 6000 : Math.min(50000, parsedMh);
   }
   cfg.settings.host_cpu_cores = Math.round(parseNum('hostCpuInput', 16));
   cfg.settings.host_ram_gb = Math.round(parseNum('hostRamInput', 32));
@@ -9123,6 +10060,14 @@ async function saveConfig(forcedMode) {
   cfg.settings.stop_on_public_read_target = Boolean(document.getElementById('stopOnPublicReadChk').checked);
   cfg.task.target_clicks = Math.round(parseNum('targetClicksInput', 100));
   cfg.task.target_likes = Math.round(parseNum('targetLikesInput', 20));
+  var liMaxInp = document.getElementById('likeIntervalMaxInput');
+  if (liMaxInp) {
+    var rawLi = liMaxInp.value.trim();
+    var parsedLi = rawLi === '' ? 0 : parseFloat(rawLi);
+    cfg.task.like_interval_max = isNaN(parsedLi) || parsedLi < 0 ? 0 : Math.min(1440, parsedLi);
+  }
+  var liUnitSel = document.getElementById('likeIntervalUnitSelect');
+  cfg.task.like_interval_unit = (liUnitSel && liUnitSel.value === 'minutes') ? 'minutes' : 'seconds';
   cfg.task.target_comments = Math.round(parseNum('targetCommentsInput', 10));
   cfg.task.comment_interval_max = parseNum('commentIntervalMaxInput', 3);
   cfg.task.comment_interval_unit = document.getElementById('commentIntervalUnitSelect').value === 'seconds' ? 'seconds' : 'minutes';
@@ -9840,24 +10785,31 @@ async function pollStatus() {
       var mEl = document.getElementById('proxyLedgerMetrics');
       var bEl = document.getElementById('proxyLedgerBudget');
       if (mEl) {
+        var billedNum = Number(lg.billed_ips || 0);
+        var billedRatio = Number(lg.billed_reuse_ratio || lg.reuse_ratio || 1).toFixed(2);
+        var deadBanNum = Number(lg.dead_blacklisted || 0);
         mEl.textContent =
-          '代理账本 · 提取 ' + (lg.extracted_ips || 0) + ' IP (' + (lg.api_calls || 0) + '批) · ' +
-          '跨帖分配 ' + (lg.assigned_hits || 0) + ' 次 (复用 ' + Number(lg.reuse_ratio || 1).toFixed(2) + 'x) · ' +
-          '本篇跳过保留 ' + (lg.local_skips || 0) + ' · ' +
+          '代理账本 · 提取 ' + (lg.extracted_ips || 0) + ' / 实扣 ' + billedNum + ' IP (' + (lg.api_calls || 0) + '批) · ' +
+          '跨帖分配 ' + (lg.assigned_hits || 0) + ' 次 (实扣复用 ' + billedRatio + 'x) · ' +
+          '全服拉黑死节点 ' + deadBanNum + ' · ' +
           '省流拦截大图 ' + (st.blocked_heavy || 0) + ' / 静态缓存 ' + (st.cache_hits || 0);
       }
       if (bEl) {
         var hLim = Number(lg.hourly_limit || 0);
         var hUsed = Number(lg.hourly_extracted || 0);
+        var inlineBtn = document.getElementById('btnInlineResetBreaker');
         if (lg.breaker_tripped) {
           bEl.textContent = '硬熔断已触发 (' + hUsed + '/' + hLim + ' IP/h)';
           bEl.style.color = '#FCA5A5';
+          if (inlineBtn) inlineBtn.style.display = 'inline-block';
         } else if (hLim > 0) {
           bEl.textContent = '近1小时提取 ' + hUsed + ' / ' + hLim + ' IP';
           bEl.style.color = hUsed >= hLim * 0.8 ? '#FCD34D' : '#6EE7B7';
+          if (inlineBtn) inlineBtn.style.display = hUsed >= hLim * 0.8 ? 'inline-block' : 'none';
         } else {
           bEl.textContent = '近1小时提取 ' + hUsed + ' IP (不限额)';
           bEl.style.color = '#A1A1AA';
+          if (inlineBtn) inlineBtn.style.display = 'none';
         }
       }
     }
@@ -9920,9 +10872,12 @@ async function pollStatus() {
       }
     }
     setButtonsRunning(auxRunning, anyJobRunning, data.mode || '');
-    if ((anyJobRunning || auxRunning) && !pollTimer) {
-      pollTimer = setInterval(pollStatus, 1200);
-    } else if (!anyJobRunning && !auxRunning && pollTimer) {
+    var hasScheduledPending = (data.jobs || []).some(function(j){
+      return j && j.status === 'pending' && (Boolean(j.scheduled_start_at) || Number(j.scheduled_start_ts || 0) > 0);
+    });
+    if ((anyJobRunning || auxRunning || hasScheduledPending) && !pollTimer) {
+      pollTimer = setInterval(pollStatus, 1500);
+    } else if (!anyJobRunning && !auxRunning && !hasScheduledPending && pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
     }
@@ -9949,6 +10904,21 @@ async function launchJobModes(modes, autoStart) {
   var pacingMode = pModeEl ? String(pModeEl.value || 'fast') : 'fast';
   var pacingDur = pDurEl ? (parseInt(pDurEl.value, 10) || 60) : 60;
   var schedAt = schedEl ? String(schedEl.value || '').trim() : '';
+  var schedTs = 0;
+  var schedDelaySec = 0;
+  if (schedAt) {
+    var parsedMs = _parseGuiLocalDtMs(schedAt);
+    if (!parsedMs) {
+      showToast('⚠️ 定时时间格式无效，请重新选择或点「立即」', true);
+      return;
+    }
+    schedDelaySec = Math.round((parsedMs - Date.now()) / 1000);
+    if (schedDelaySec <= 5) {
+      showToast('⚠️ 定时预约时间早于或过于接近当前时间，请重新选择未来时间或点「立即」后再开跑', true);
+      return;
+    }
+    schedTs = Math.round(parsedMs / 1000);
+  }
   try {
     var res = await fetch('/api/jobs/create', {
       method: 'POST',
@@ -9960,13 +10930,17 @@ async function launchJobModes(modes, autoStart) {
         target_clicks: t.target_clicks,
         target_likes: t.target_likes,
         target_comments: t.target_comments,
+        like_interval_max: t.like_interval_max !== undefined ? t.like_interval_max : 0,
+        like_interval_unit: t.like_interval_unit || 'seconds',
         comment_interval_max: t.comment_interval_max,
         comment_interval_unit: t.comment_interval_unit,
         comments: t.comments,
         enable_spintax_dedup: t.enable_spintax_dedup,
         pacing_mode: pacingMode,
         pacing_duration_minutes: pacingDur,
-        scheduled_start_at: schedAt
+        scheduled_start_at: schedAt,
+        scheduled_start_ts: schedTs,
+        scheduled_delay_seconds: schedDelaySec
       })
     });
     var data = await res.json();
@@ -9980,9 +10954,19 @@ async function launchJobModes(modes, autoStart) {
     var bTa = document.getElementById('batchUrlTextarea');
     pendingBatchUrls = [];
     if (bTa) bTa.value = '';
-    if (!shouldStart || batchList.length > 1) {
+    if (!shouldStart || batchList.length > 1 || data.scheduled) {
       if (urlEl) { urlEl.value = ''; }
       if (isBatchUrlMode) onBatchUrlTextareaChanged(); else onUrlInputChanged();
+    }
+    if (data.scheduled) {
+      var waitMin = Math.max(1, Math.round(Number(data.scheduled_delay_seconds || schedDelaySec || 60) / 60));
+      var schedMsg = '⏰ 已预约 ' + (data.created_count || batchList.length) + ' 篇文章，将于 ' + schedAt.replace('T', ' ') + '（约 ' + waitMin + ' 分钟后）自动开跑！';
+      document.getElementById('logBox').textContent = schedMsg;
+      showToast(schedMsg, false);
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = setInterval(pollStatus, 1500);
+      await pollStatus();
+      return;
     }
     if (!shouldStart) {
       var qMsg = batchList.length > 1
@@ -10006,7 +10990,7 @@ async function launchJobModes(modes, autoStart) {
       showToast('🚀 任务 [' + focusedJobId + '] 已启动运行！', false);
     }
     if (pollTimer) clearInterval(pollTimer);
-    pollTimer = setInterval(pollStatus, 1200);
+    pollTimer = setInterval(pollStatus, 1500);
     await pollStatus();
   } catch (e) {
     document.getElementById('logBox').textContent = '❌ 创建任务异常: ' + e;
@@ -10107,6 +11091,8 @@ function cloneGuiJobToComposer(jobId) {
   var mEl = document.getElementById('chkModeComment'); if (mEl) mEl.checked = modes.indexOf('comment') !== -1;
   var tcEl = document.getElementById('targetClicksInput'); if (tcEl && j.target_clicks) tcEl.value = String(j.target_clicks);
   var tlEl = document.getElementById('targetLikesInput'); if (tlEl && j.target_likes) tlEl.value = String(j.target_likes);
+  var liMaxEl = document.getElementById('likeIntervalMaxInput'); if (liMaxEl) liMaxEl.value = String(j.like_interval_max !== undefined ? j.like_interval_max : 0);
+  var liUnitEl = document.getElementById('likeIntervalUnitSelect'); if (liUnitEl) liUnitEl.value = j.like_interval_unit === 'minutes' ? 'minutes' : 'seconds';
   var tmEl = document.getElementById('targetCommentsInput'); if (tmEl && j.target_comments) tmEl.value = String(j.target_comments);
   syncPresetButtons();
   updateJobPrediction();
@@ -10237,6 +11223,8 @@ async function loadSaasMe() {
       }
     }
     if (adminBtn) adminBtn.style.display = isAdm ? 'inline-block' : 'none';
+    var billBtn = document.getElementById('btnBillingModal');
+    if (billBtn) billBtn.style.display = isAdm ? 'inline-block' : 'none';
     var admEls = document.querySelectorAll('.admin-only');
     for (var i = 0; i < admEls.length; i++) {
       admEls[i].style.display = isAdm ? '' : 'none';
@@ -10265,6 +11253,27 @@ function _fmtLocalDt(d) {
   return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes());
 }
 
+function _parseGuiLocalDtMs(rawStr) {
+  var s = String(rawStr || '').trim();
+  if (!s) return 0;
+  var m = s.match(/^(\\d{4})-(\\d{2})-(\\d{2})[T ](\\d{2}):(\\d{2})(?::(\\d{2}))?$/);
+  if (m) {
+    var d = new Date(
+      parseInt(m[1], 10),
+      parseInt(m[2], 10) - 1,
+      parseInt(m[3], 10),
+      parseInt(m[4], 10),
+      parseInt(m[5], 10),
+      parseInt(m[6] || '0', 10),
+      0
+    );
+    var ms = d.getTime();
+    return isNaN(ms) ? 0 : ms;
+  }
+  var parsed = Date.parse(s);
+  return isNaN(parsed) ? 0 : parsed;
+}
+
 function applyGuiSchedulePreset(preset) {
   var el = document.getElementById('scheduledStartInput');
   if (!el) return;
@@ -10286,8 +11295,17 @@ function updateSchedulePreview() {
   var btn = document.getElementById('btnLaunchMulti');
   var v = el ? String(el.value || '').trim() : '';
   if (v) {
-    if (pv) { pv.textContent = '预约 ' + v.replace('T', ' '); pv.style.color = '#F5C77E'; }
-    if (btn) btn.textContent = '⏰ 确认定时预约';
+    var targetMs = _parseGuiLocalDtMs(v);
+    var diffSec = targetMs ? Math.round((targetMs - Date.now()) / 1000) : 0;
+    if (diffSec <= 5) {
+      if (pv) { pv.textContent = '⚠️ 时间早于当前，请重选'; pv.style.color = '#FBBF24'; }
+      if (btn) btn.textContent = '⏰ 请重选预约时间';
+    } else {
+      var diffMin = Math.max(1, Math.round(diffSec / 60));
+      var waitTxt = diffMin >= 60 ? ('约 ' + Math.floor(diffMin / 60) + '小时' + (diffMin % 60 > 0 ? (diffMin % 60) + '分' : '') + '后') : ('约 ' + diffMin + ' 分钟后');
+      if (pv) { pv.textContent = '预约 ' + v.replace('T', ' ').slice(5) + '（' + waitTxt + '）'; pv.style.color = '#F5C77E'; }
+      if (btn) btn.textContent = '⏰ 确认定时预约';
+    }
   } else {
     if (pv) { pv.textContent = '默认立即执行'; pv.style.color = '#8A7B76'; }
     if (btn) btn.textContent = '🚀 立即运行';
@@ -10412,6 +11430,139 @@ async function submitChangePwd() {
   } catch (e) {
     showToast('❌ 修改密码请求异常: ' + e, true);
   }
+}
+
+var billingCurrentDays = 30;
+var billingCurrentTab = 'tenant';
+
+function openBillingModal() {
+  var m = document.getElementById('billingModal');
+  if (m) m.style.display = 'flex';
+  loadBillingSummary(billingCurrentDays);
+}
+
+function closeBillingModal() {
+  var m = document.getElementById('billingModal');
+  if (m) m.style.display = 'none';
+}
+
+function switchBillingTab(tab) {
+  billingCurrentTab = tab === 'day' ? 'day' : 'tenant';
+  var tBtn = document.getElementById('bTabTenant');
+  var dBtn = document.getElementById('bTabDay');
+  var tWrap = document.getElementById('billingTenantWrap');
+  var dWrap = document.getElementById('billingDayWrap');
+  if (tBtn) tBtn.className = 'chip-num' + (billingCurrentTab === 'tenant' ? ' active' : '');
+  if (dBtn) dBtn.className = 'chip-num' + (billingCurrentTab === 'day' ? ' active' : '');
+  if (tWrap) tWrap.style.display = billingCurrentTab === 'tenant' ? 'block' : 'none';
+  if (dWrap) dWrap.style.display = billingCurrentTab === 'day' ? 'block' : 'none';
+}
+
+function renderBillingSummary(s) {
+  if (!s) return;
+  var pEl = document.getElementById('billingPrice1kInput');
+  if (pEl && document.activeElement !== pEl) {
+    pEl.value = Number(s.unit_price_per_1k_rmb || 1.09).toFixed(2);
+  }
+  var td = s.today || {};
+  var pt = s.period_total || {};
+  var elTC = document.getElementById('bKpiTodayCost');
+  var elTS = document.getElementById('bKpiTodaySub');
+  var elTI = document.getElementById('bKpiTodayIps');
+  var elTR = document.getElementById('bKpiTodayReuse');
+  var elPT = document.getElementById('bKpiPeriodTitle');
+  var elPC = document.getElementById('bKpiPeriodCost');
+  var elPS = document.getElementById('bKpiPeriodSub');
+  var elP30 = document.getElementById('bKpiProj30');
+  var elAD = document.getElementById('bKpiActiveDays');
+  if (elTC) elTC.textContent = '¥' + Number(td.cost_rmb || 0).toFixed(2);
+  if (elTS) elTS.textContent = (td.jobs_completed || 0) + ' 篇 · ' + (td.reads || 0) + ' 阅读 / ' + (td.likes || 0) + ' 赞 / ' + (td.comments || 0) + ' 评';
+  if (elTI) elTI.textContent = (td.billed_ips || 0) + ' IP';
+  if (elTR) elTR.textContent = '复用 ' + Number(td.reuse_ratio || 1).toFixed(2) + 'x · 提取 ' + (td.extracted_ips || 0);
+  if (elPT) elPT.textContent = '近 ' + (s.days_window || 30) + ' 天累计花费';
+  if (elPC) elPC.textContent = '¥' + Number(pt.cost_rmb || 0).toFixed(2);
+  if (elPS) elPS.textContent = '实扣 ' + (pt.billed_ips || 0) + ' IP · 均价 ¥' + Number(pt.avg_cost_per_job_rmb || 0).toFixed(2) + '/篇';
+  if (elP30) elP30.textContent = '¥' + Number(pt.projected_30d_rmb || 0).toFixed(2);
+  if (elAD) elAD.textContent = '活跃 ' + (pt.active_days || 0) + ' 天 · 复用 ' + Number(pt.reuse_ratio || 1).toFixed(2) + 'x';
+
+  var tb = document.getElementById('billingTenantBody');
+  var tRows = s.by_tenant || [];
+  if (tb) {
+    if (!tRows.length) {
+      tb.innerHTML = '<tr><td colspan="6" style="text-align:center; color:#71717A; padding:18px;">暂无持久化租户账单数据，任务运行后将自动按 15 秒增量落盘</td></tr>';
+    } else {
+      tb.innerHTML = tRows.map(function(r) {
+        return '<tr>' +
+          '<td><strong style="color:#fff;">' + escHtml(r.display_name || r.tenant) + '</strong><div style="font-size:11px;color:#A1A1AA;font-family:Consolas,monospace;">' + escHtml(r.tenant) + '</div></td>' +
+          '<td style="font-family:Consolas,monospace;color:#E4E4E7;">' + (r.jobs_completed || 0) + ' 篇</td>' +
+          '<td style="font-family:Consolas,monospace;color:#D4D4D8;">' + (r.reads || 0) + ' / <span style="color:#34D399;">' + (r.likes || 0) + '</span> / <span style="color:#818CF8;">' + (r.comments || 0) + '</span></td>' +
+          '<td style="font-family:Consolas,monospace;color:#FDBA74;">' + (r.est_billed_ips || 0) + '</td>' +
+          '<td style="font-family:Consolas,monospace;color:#A1A1AA;">¥' + Number(r.avg_cost_per_job_rmb || 0).toFixed(2) + '</td>' +
+          '<td style="font-family:Consolas,monospace;font-weight:700;color:#FF8A3D;">¥' + Number(r.cost_rmb || 0).toFixed(2) + '</td>' +
+          '</tr>';
+      }).join('');
+    }
+  }
+
+  var db = document.getElementById('billingDayBody');
+  var dRows = s.by_day || [];
+  if (db) {
+    if (!dRows.length) {
+      db.innerHTML = '<tr><td colspan="6" style="text-align:center; color:#71717A; padding:18px;">暂无按天账单记录</td></tr>';
+    } else {
+      db.innerHTML = dRows.map(function(r) {
+        return '<tr>' +
+          '<td style="font-family:Consolas,monospace;color:#fff;font-weight:600;">' + escHtml(r.day) + '</td>' +
+          '<td style="font-family:Consolas,monospace;color:#E4E4E7;">' + (r.jobs_completed || 0) + ' 篇</td>' +
+          '<td style="font-family:Consolas,monospace;color:#D4D4D8;">' + (r.reads || 0) + ' / <span style="color:#34D399;">' + (r.likes || 0) + '</span> / <span style="color:#818CF8;">' + (r.comments || 0) + '</span></td>' +
+          '<td style="font-family:Consolas,monospace;color:#FDBA74;">' + (r.extracted_ips || 0) + ' / ' + (r.billed_ips || 0) + '</td>' +
+          '<td style="font-family:Consolas,monospace;color:#34D399;">' + Number(r.reuse_ratio || 1).toFixed(2) + 'x</td>' +
+          '<td style="font-family:Consolas,monospace;font-weight:700;color:#FF8A3D;">¥' + Number(r.cost_rmb || 0).toFixed(2) + '</td>' +
+          '</tr>';
+      }).join('');
+    }
+  }
+}
+
+async function loadBillingSummary(days) {
+  billingCurrentDays = Number(days) || 30;
+  var w7 = document.getElementById('bWin7');
+  var w30 = document.getElementById('bWin30');
+  var w90 = document.getElementById('bWin90');
+  if (w7) w7.className = 'chip-num' + (billingCurrentDays === 7 ? ' active' : '');
+  if (w30) w30.className = 'chip-num' + (billingCurrentDays === 30 ? ' active' : '');
+  if (w90) w90.className = 'chip-num' + (billingCurrentDays === 90 ? ' active' : '');
+  try {
+    var res = await fetch('/api/billing/summary?days=' + encodeURIComponent(String(billingCurrentDays)));
+    var data = await res.json();
+    if (data && data.ok && data.summary) {
+      renderBillingSummary(data.summary);
+    }
+  } catch (e) {}
+}
+
+async function saveBillingUnitPrice() {
+  var pEl = document.getElementById('billingPrice1kInput');
+  var hEl = document.getElementById('billingPriceSavedHint');
+  var val = Number(pEl ? pEl.value : 1.09);
+  if (isNaN(val) || val < 0) val = 1.09;
+  try {
+    var res = await fetch('/api/billing/price', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ price_per_1k_rmb: val, days: billingCurrentDays })
+    });
+    var data = await res.json();
+    if (data && data.ok) {
+      if (hEl) hEl.textContent = '已保存 (¥' + Number(val).toFixed(2) + '/千IP)';
+      if (data.summary) renderBillingSummary(data.summary);
+      setTimeout(function() { if (hEl) hEl.textContent = ''; }, 3000);
+    }
+  } catch (e) {}
+}
+
+function exportBillingCsv() {
+  window.location.href = '/api/billing/export_csv?days=' + encodeURIComponent(String(billingCurrentDays));
 }
 
 function openTenantModal() {
@@ -10774,21 +11925,47 @@ def _serialize_job(job: dict) -> dict:
         "read_count_live": st.get("read_count_live"),
         "pacing_mode": str(job.get("pacing_mode") or "fast"),
         "pacing_duration_minutes": int(job.get("pacing_duration_minutes") or 60),
+        "like_interval_max": float(job.get("like_interval_max") or 0),
+        "like_interval_unit": str(job.get("like_interval_unit") or "seconds"),
         "scheduled_start_at": str(job.get("scheduled_start_at") or ""),
+        "scheduled_start_ts": float(job.get("scheduled_start_ts") or 0),
+        "scheduled_remaining_sec": max(0, int(round(float(job.get("scheduled_start_ts") or 0) - time.time()))) if float(job.get("scheduled_start_ts") or 0) > 0 else 0,
         "percent": _compute_job_percent(job),
     }
 
 
+def _parse_scheduled_start_ts(raw_str: str) -> Optional[float]:
+    raw = str(raw_str or "").strip()
+    if not raw:
+        return None
+    try:
+        iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        dt = datetime.datetime.fromisoformat(iso)
+        if dt.tzinfo is not None:
+            return dt.timestamp()
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
 def _is_scheduled_job_due(job: dict) -> bool:
+    """判定定时预约任务是否已到点。优先按服务端统一的 UTC epoch 时间戳比对，彻底免疫浏览器与服务器时区/时钟偏差。"""
+    ts_val = job.get("scheduled_start_ts")
+    if ts_val is not None:
+        try:
+            ts_f = float(ts_val)
+            if ts_f > 0:
+                return time.time() >= ts_f
+        except Exception:
+            pass
     raw = str(job.get("scheduled_start_at") or "").strip()
     if not raw:
         return True
-    try:
-        cleaned = raw.replace("Z", "")
-        dt = datetime.datetime.fromisoformat(cleaned)
-        return dt <= datetime.datetime.now()
-    except Exception:
-        return True
+    parsed_ts = _parse_scheduled_start_ts(raw)
+    if parsed_ts is None:
+        # 容错保护：非空但格式异常的定时字段严禁静默立即开跑
+        return False
+    return time.time() >= parsed_ts
 
 
 def _build_telegram_job_html(job: dict, brand_title: str = "东财天枢 · PIVOT") -> str:
@@ -10968,6 +12145,7 @@ async def _run_job_entry(job_id: str) -> None:
         LAST_STATS = dict(eng.stats)
         LAST_LOGS = list(eng.live_logs)
         _persist_job_to_db(job)
+        _flush_billing_ledger_to_db()
         if job.get("status") == "completed":
             asyncio.create_task(_send_telegram_job_report_bg(job))
         if not was_manual_stop:
@@ -11407,11 +12585,11 @@ def _compute_dynamic_proxy_num(caller_max_uses: int = 1) -> int:
         smooth_batch = max(4, min(10, total_conc + 2))
         return min(smooth_batch, max(4, int(math.ceil(max_remaining_clicks * 1.1))))
 
-    # 多篇极速并发：单篇维持 8~16 个；多篇并发时根据在跑任务数弹性扩容至最高 32/36 个
-    base_cap = 16 if os.name == "nt" else 24
-    burst_cap = min(36, max(base_cap, total_conc)) if active_jobs > 1 else base_cap
+    # 多篇极速并发：单篇维持 8~14 个；多篇并发时保持紧凑微批（上限 24），配合『已付费IP优先榨干』避免一次拉取过多闲置IP
+    base_cap = 14 if os.name == "nt" else 20
+    burst_cap = min(24, max(base_cap, total_conc)) if active_jobs > 1 else base_cap
     effective_parallel = min(burst_cap, max(max_single_conc, total_conc))
-    raw_est = max(8, min(burst_cap, int(math.ceil(effective_parallel * 1.0))))
+    raw_est = max(6, min(burst_cap, int(math.ceil(effective_parallel * 0.9))))
     raw_est = min(raw_est, max(5, int(math.ceil(max_remaining_clicks * 1.1))))
     return max(5, min(burst_cap, raw_est))
 
@@ -11589,6 +12767,11 @@ def _spawn_multi_job(
         pacing_mode = "fast"
     pacing_duration_minutes = max(5, min(1440, int(task_payload.get("pacing_duration_minutes") or 60)))
     scheduled_start_at = str(task_payload.get("scheduled_start_at") or "").strip()
+    scheduled_start_ts = float(task_payload.get("scheduled_start_ts") or 0)
+    like_interval_max = max(0.0, float(task_payload.get("like_interval_max") or 0))
+    like_interval_unit = str(task_payload.get("like_interval_unit") or "seconds").strip().lower()
+    if like_interval_unit not in ("seconds", "minutes"):
+        like_interval_unit = "seconds"
     override_cfg = {
         "url": url_str,
         "resolved_url_id": url_id,
@@ -11599,6 +12782,8 @@ def _spawn_multi_job(
         "target_clicks": max(1, int(task_payload.get("target_clicks") or 100)),
         "target_likes": max(1, int(task_payload.get("target_likes") or 20)),
         "target_comments": max(1, int(task_payload.get("target_comments") or 10)),
+        "like_interval_max": like_interval_max,
+        "like_interval_unit": like_interval_unit,
         "comment_interval_max": float(task_payload.get("comment_interval_max") or 3),
         "comment_interval_unit": str(task_payload.get("comment_interval_unit") or "minutes"),
         "comments": list(task_payload.get("comments") or DEFAULT_COMMENTS),
@@ -11606,6 +12791,7 @@ def _spawn_multi_job(
         "pacing_mode": pacing_mode,
         "pacing_duration_minutes": pacing_duration_minutes,
         "scheduled_start_at": scheduled_start_at,
+        "scheduled_start_ts": scheduled_start_ts,
     }
     engine = None
     initial_stats = {
@@ -11661,9 +12847,12 @@ def _spawn_multi_job(
         "target_clicks": override_cfg["target_clicks"],
         "target_likes": override_cfg["target_likes"],
         "target_comments": override_cfg["target_comments"],
+        "like_interval_max": like_interval_max,
+        "like_interval_unit": like_interval_unit,
         "pacing_mode": pacing_mode,
         "pacing_duration_minutes": pacing_duration_minutes,
         "scheduled_start_at": scheduled_start_at,
+        "scheduled_start_ts": scheduled_start_ts,
         "task_override": override_cfg,
         "status": "running" if auto_start else "pending",
         "created_at": time.strftime("%H:%M:%S"),
@@ -11860,6 +13049,12 @@ async def handle_save_config(request):
     atomic_save_config(merged_cfg, cfg_file)
     invalidate_config_cache(cfg_file)
     if user.get("role") == "admin":
+        # 管理员调高或关闭每小时上限后，立即重新评估并自动解除已触发的熔断锁
+        try:
+            new_h_cap = max(0, int(merged_settings.get("max_hourly_proxy_ips") if merged_settings.get("max_hourly_proxy_ips") is not None else 6000))
+        except Exception:
+            new_h_cap = 6000
+        ProxyPool.get_ledger_snapshot(max_hourly_limit=new_h_cap)
         # 管理员修改平台代理 API 后，强制热刷新全服所有运行中任务（含所有租户）的代理池
         for j in list(MULTI_JOBS.values()):
             eng = j.get("engine") if j else None
@@ -12137,6 +13332,75 @@ async def handle_reset_proxy_budget(request):
     return web.json_response({"ok": True, "msg": "✅ 已清零近1小时代理提取熔断计数，可继续执行任务"})
 
 
+async def handle_billing_summary(request):
+    user = _get_req_user(request)
+    if not user or user.get("role") != "admin":
+        return web.json_response({"ok": False, "error": "仅管理员可查看平台用量与账单统计"}, status=403)
+    try:
+        days = int(request.query.get("days", "30"))
+    except Exception:
+        days = 30
+    return web.json_response({"ok": True, "summary": _build_billing_summary(days=days)})
+
+
+async def handle_billing_price(request):
+    user = _get_req_user(request)
+    if not user or user.get("role") != "admin":
+        return web.json_response({"ok": False, "error": "仅管理员可修改代理单价"}, status=403)
+    body = await request.json()
+    try:
+        per_1k = max(0.0, min(1000.0, float(body.get("price_per_1k_rmb", 1.09))))
+    except Exception:
+        per_1k = 1.09
+    per_ip = round(per_1k / 1000.0, 6)
+    cfg = repair_and_load_config(CONFIG_FILE)
+    cfg.setdefault("settings", {})["proxy_ip_unit_price_rmb"] = per_ip
+    atomic_save_config(cfg, CONFIG_FILE)
+    invalidate_config_cache(CONFIG_FILE)
+    try:
+        days = int(body.get("days", 30))
+    except Exception:
+        days = 30
+    return web.json_response({"ok": True, "unit_price_per_1k_rmb": round(per_1k, 2), "summary": _build_billing_summary(days=days)})
+
+
+async def handle_billing_export_csv(request):
+    user = _get_req_user(request)
+    if not user or user.get("role") != "admin":
+        return web.json_response({"ok": False, "error": "仅管理员可导出账单"}, status=403)
+    try:
+        days = int(request.query.get("days", "30"))
+    except Exception:
+        days = 30
+    s = _build_billing_summary(days=days)
+    def _csv_esc(v):
+        txt = str(v if v is not None else "")
+        return '"' + txt.replace('"', '""') + '"' if any(c in txt for c in (',', '"', '\\n', '\\r')) else txt
+    lines = ["\\ufeff报表类型,日期/租户,备注名称,完成篇数,累计阅读,累计点赞,累计评论,实扣IP,复用倍率,单篇均价(元),预估成本(元)"]
+    for r in s.get("by_tenant") or []:
+        lines.append(",".join(_csv_esc(x) for x in (
+            "按租户汇总", r.get("tenant"), r.get("display_name"), r.get("jobs_completed"),
+            r.get("reads"), r.get("likes"), r.get("comments"), r.get("est_billed_ips"),
+            "-", f"{float(r.get('avg_cost_per_job_rmb') or 0):.2f}", f"{float(r.get('cost_rmb') or 0):.2f}",
+        )))
+    for r in s.get("by_day") or []:
+        jc = int(r.get("jobs_completed") or 0)
+        avg_d = f"{(float(r.get('cost_rmb') or 0) / jc):.2f}" if jc > 0 else "-"
+        lines.append(",".join(_csv_esc(x) for x in (
+            "按天汇总", r.get("day"), "全服汇总", jc,
+            r.get("reads"), r.get("likes"), r.get("comments"), r.get("billed_ips"),
+            f"{float(r.get('reuse_ratio') or 1):.2f}x", avg_d, f"{float(r.get('cost_rmb') or 0):.2f}",
+        )))
+    csv_body = "\\r\\n".join(lines)
+    fname = f"eastmoney_billing_{s.get('days_window', 30)}d.csv"
+    return web.Response(
+        text=csv_body,
+        content_type="text/csv",
+        charset="utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
 async def handle_test_proxy(request):
     user = _get_req_user(request)
     if not user or user.get("role") != "admin":
@@ -12186,7 +13450,22 @@ async def handle_jobs_create(request):
     body = await request.json()
     cfg = repair_and_load_config(cfg_file)
     base_task = dict(cfg.get("task") or {})
-    for k in ("url", "target_clicks", "target_likes", "target_comments", "comment_interval_max", "comment_interval_unit", "comments", "enable_spintax_dedup", "pacing_mode", "pacing_duration_minutes", "scheduled_start_at"):
+    for k in (
+        "url",
+        "target_clicks",
+        "target_likes",
+        "target_comments",
+        "like_interval_max",
+        "like_interval_unit",
+        "comment_interval_max",
+        "comment_interval_unit",
+        "comments",
+        "enable_spintax_dedup",
+        "pacing_mode",
+        "pacing_duration_minutes",
+        "scheduled_start_at",
+        "scheduled_start_ts",
+    ):
         if k in body and body[k] is not None:
             base_task[k] = body[k]
     raw_modes = body.get("modes") or ["click"]
@@ -12208,8 +13487,46 @@ async def handle_jobs_create(request):
     if not candidate_urls:
         return web.json_response({"ok": False, "error": "请先输入目标财富号文章链接"})
 
+    # 统一换算定时启动时间戳：优先使用浏览器计算的相对延迟 scheduled_delay_seconds，彻底免疫租户本机与服务器时区/时钟偏差
+    raw_sched_at = str(body.get("scheduled_start_at") if "scheduled_start_at" in body else base_task.get("scheduled_start_at") or "").strip()
+    raw_delay_sec = body.get("scheduled_delay_seconds")
+    raw_sched_ts = body.get("scheduled_start_ts")
+    effective_sched_ts = 0.0
+    effective_delay_sec = 0
+    if raw_sched_at or (raw_delay_sec is not None and float(raw_delay_sec or 0) > 0) or (raw_sched_ts is not None and float(raw_sched_ts or 0) > 0):
+        try:
+            delay_f = float(raw_delay_sec) if raw_delay_sec is not None else 0.0
+        except Exception:
+            delay_f = 0.0
+        try:
+            ts_f = float(raw_sched_ts) if raw_sched_ts is not None else 0.0
+        except Exception:
+            ts_f = 0.0
+        if delay_f > 5.0:
+            effective_sched_ts = time.time() + delay_f
+            effective_delay_sec = int(round(delay_f))
+        elif raw_delay_sec is not None and raw_sched_at:
+            return web.json_response({"ok": False, "error": "定时预约时间必须晚于当前时间，请重新选择未来时间或点「立即」"})
+        elif ts_f > 0:
+            effective_sched_ts = ts_f
+            effective_delay_sec = max(0, int(round(ts_f - time.time())))
+        else:
+            parsed_ts = _parse_scheduled_start_ts(raw_sched_at)
+            if parsed_ts is None:
+                return web.json_response({"ok": False, "error": "定时预约时间格式无效，请重新选择时间"})
+            effective_sched_ts = parsed_ts
+            effective_delay_sec = max(0, int(round(parsed_ts - time.time())))
+        base_task["scheduled_start_at"] = raw_sched_at
+        base_task["scheduled_start_ts"] = effective_sched_ts
+    else:
+        base_task["scheduled_start_at"] = ""
+        base_task["scheduled_start_ts"] = 0.0
+
     auto_start = bool(body.get("auto_start", True))
-    is_future_sched = not _is_scheduled_job_due({"scheduled_start_at": base_task.get("scheduled_start_at")})
+    is_future_sched = not _is_scheduled_job_due({
+        "scheduled_start_at": base_task.get("scheduled_start_at"),
+        "scheduled_start_ts": base_task.get("scheduled_start_ts"),
+    })
     is_adm = user.get("role") == "admin"
     max_tasks = 999 if is_adm else max(1, int(user.get("max_active_tasks") or 5))
     max_conc_cap = 60 if is_adm else max(1, int(user.get("max_concurrency") or 5))
@@ -12242,7 +13559,8 @@ async def handle_jobs_create(request):
             max_conc_cap=max_conc_cap,
         )
         if is_future_sched:
-            job["logs"].append(f"⏰ 已定时预约于 {str(base_task.get('scheduled_start_at') or '').replace('T', ' ')} 自动开跑")
+            wait_min = max(1, int(round(effective_delay_sec / 60.0))) if effective_delay_sec > 0 else 1
+            job["logs"].append(f"⏰ 已定时预约于 {str(base_task.get('scheduled_start_at') or '').replace('T', ' ')}（约 {wait_min} 分钟后）自动开跑")
             _persist_job_to_db(job)
         elif auto_start and not should_start_this:
             job["logs"].append("⏳ 当前同时运行槽位已满，已自动转入待启动队列，前序文章完结后将自动接力开跑")
@@ -12257,6 +13575,10 @@ async def handle_jobs_create(request):
         "created_count": len(created_jobs),
         "started_count": started_cnt,
         "queued_count": queued_cnt,
+        "scheduled": is_future_sched,
+        "scheduled_start_at": base_task.get("scheduled_start_at") or "",
+        "scheduled_start_ts": effective_sched_ts,
+        "scheduled_delay_seconds": effective_delay_sec,
     })
 
 
@@ -12272,10 +13594,14 @@ async def handle_jobs_action(request):
 
     if action == "start_all_pending":
         to_start = []
+        skipped_scheduled = 0
         running_cnt = sum(1 for jid in visible_ids if MULTI_JOBS.get(jid, {}).get("status") in ("running", "paused"))
         for jid in reversed(visible_ids):
             j = MULTI_JOBS.get(jid)
             if j and j.get("status") == "pending":
+                if not _is_scheduled_job_due(j):
+                    skipped_scheduled += 1
+                    continue
                 if not is_adm and (running_cnt + len(to_start)) >= max_tasks:
                     break
                 to_start.append(j)
@@ -12287,7 +13613,7 @@ async def handle_jobs_action(request):
         for j in to_start:
             if _start_pending_job(j, planned_active_jobs=planned_total):
                 started += 1
-        return web.json_response({"ok": True, "started": started})
+        return web.json_response({"ok": True, "started": started, "skipped_scheduled": skipped_scheduled})
 
     if action == "stop_all":
         for jid in visible_ids:
@@ -12545,11 +13871,11 @@ async def handle_status(request):
     user_cap = 60 if is_adm else max(1, int(user.get("max_concurrency") or 5))
     alloc = _compute_platform_auto_allocation(tenant_cap=user_cap)
     adm_cfg_for_ledger = load_config_cached(CONFIG_FILE)
-    raw_h_cap = (adm_cfg_for_ledger.get("settings") or {}).get("max_hourly_proxy_ips", 1800)
+    raw_h_cap = (adm_cfg_for_ledger.get("settings") or {}).get("max_hourly_proxy_ips", 6000)
     try:
-        hourly_cap_val = max(0, int(raw_h_cap if raw_h_cap is not None else 1800))
+        hourly_cap_val = max(0, int(raw_h_cap if raw_h_cap is not None else 6000))
     except Exception:
-        hourly_cap_val = 1800
+        hourly_cap_val = 6000
     proxy_ledger = ProxyPool.get_ledger_snapshot(hourly_cap_val) if is_adm else None
     return web.json_response({
         "running": aux_running or any_job_running,
@@ -12613,6 +13939,7 @@ async def _saas_expiry_watchdog(app):
                         eng = j.get("engine")
                         if eng is not None:
                             eng.stop_requested = True
+                            eng.stop_reason = f"月卡到期或被停用（{reason}）"
                             eng._log(f"🔒 [月卡到期自动停机] {reason}")
                         j["status"] = "stopped"
                         _persist_job_to_db(j)
@@ -12629,7 +13956,7 @@ async def _scheduled_jobs_watchdog(app):
                 j = MULTI_JOBS.get(jid)
                 if not j or j.get("status") != "pending":
                     continue
-                if not str(j.get("scheduled_start_at") or "").strip():
+                if not (str(j.get("scheduled_start_at") or "").strip() or float(j.get("scheduled_start_ts") or 0) > 0):
                     continue
                 if not _is_scheduled_job_due(j):
                     continue
@@ -12657,6 +13984,15 @@ async def _scheduled_jobs_watchdog(app):
             pass
 
 
+async def _billing_flush_watchdog(app):
+    while True:
+        await asyncio.sleep(15)
+        try:
+            _flush_billing_ledger_to_db()
+        except Exception:
+            pass
+
+
 async def _on_startup(app):
     loop = asyncio.get_running_loop()
     orig_handler = loop.get_exception_handler()
@@ -12677,6 +14013,7 @@ async def _on_startup(app):
     _restore_jobs_from_db()
     app["watchdog"] = asyncio.create_task(_saas_expiry_watchdog(app))
     app["schedule_watchdog"] = asyncio.create_task(_scheduled_jobs_watchdog(app))
+    app["billing_watchdog"] = asyncio.create_task(_billing_flush_watchdog(app))
 
 
 async def _on_cleanup(app):
@@ -12686,6 +14023,10 @@ async def _on_cleanup(app):
     swd = app.get("schedule_watchdog")
     if swd:
         swd.cancel()
+    bwd = app.get("billing_watchdog")
+    if bwd:
+        bwd.cancel()
+    _flush_billing_ledger_to_db()
     # 优雅关闭所有运行中的任务与子进程，彻底杜绝孤儿 Chromium 进程残留
     pending_tasks = []
     for j in list(MULTI_JOBS.values()):
@@ -13087,6 +14428,9 @@ def main():
     app.router.add_post("/api/accounts/health_action", handle_accounts_health_action)
     app.router.add_post("/api/test_proxy", handle_test_proxy)
     app.router.add_post("/api/proxy/reset_budget", handle_reset_proxy_budget)
+    app.router.add_get("/api/billing/summary", handle_billing_summary)
+    app.router.add_post("/api/billing/price", handle_billing_price)
+    app.router.add_get("/api/billing/export_csv", handle_billing_export_csv)
     app.router.add_post("/api/jobs/create", handle_jobs_create)
     app.router.add_post("/api/jobs/action", handle_jobs_action)
     app.router.add_post("/api/run", handle_run)

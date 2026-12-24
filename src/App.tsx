@@ -53,6 +53,7 @@ import {
   formatScheduledStartLabel,
   getTenantEffectiveStatus,
   isScheduledJobDue,
+  parseScheduledStartMs,
 } from './engine/tenantEngine';
 import { TaskConsoleView } from './components/TaskConsoleView';
 import { AccountPoolView } from './components/AccountPoolView';
@@ -60,6 +61,7 @@ import { CommentRiskView } from './components/CommentRiskView';
 import { CodeRepairHubView } from './components/CodeRepairHubView';
 import { TenantSaasView } from './components/TenantSaasView';
 import { CustomerWorkspaceView } from './components/CustomerWorkspaceView';
+import { VipGuideView } from './components/VipGuideView';
 import {
   PerformanceBucket,
   createInitialPerformanceBuckets,
@@ -68,7 +70,7 @@ import {
   rollPerformanceWindow,
 } from './engine/telemetryEngine';
 
-type ActiveTab = 'console' | 'tenants' | 'accounts' | 'comments' | 'code';
+type ActiveTab = 'console' | 'tenants' | 'accounts' | 'comments' | 'code' | 'guide';
 
 export type MultiJobControlAction =
   | 'pause'
@@ -82,7 +84,14 @@ export type MultiJobControlAction =
   | 'resume_all';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('console');
+  const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
+    if (typeof window !== 'undefined') {
+      if (window.location.hash === '#guide' || new URLSearchParams(window.location.search).get('guide') === '1') {
+        return 'guide';
+      }
+    }
+    return 'console';
+  });
   const [accounts, setAccounts] = useState<AccountItem[]>(INITIAL_ACCOUNTS);
   const [task, setTask] = useState<TaskConfig>(INITIAL_TASK_CONFIG);
   const [settings, setSettings] = useState<EngineSettings>(INITIAL_ENGINE_SETTINGS);
@@ -164,12 +173,12 @@ export default function App() {
     // Pick the oldest due queued job (towards the end of the array since new jobs prepend)
     for (let idx = jobsList.length - 1; idx >= 0; idx--) {
       const cand = jobsList[idx];
-      if (cand.status === 'queued' && isScheduledJobDue(cand.scheduled_start_at, nowMs)) {
+      if (cand.status === 'queued' && isScheduledJobDue(cand.scheduled_start_at, nowMs, cand.scheduled_start_ts)) {
         const next = [...jobsList];
         next[idx] = {
           ...cand,
           status: 'running',
-          last_update_note: cand.scheduled_start_at
+          last_update_note: cand.scheduled_start_at || cand.scheduled_start_ts
             ? `⏰ 定时预约已到点 · 自动启动执行`
             : '前序任务完结空出槽位 · 已自动接力并发执行',
         };
@@ -213,7 +222,11 @@ export default function App() {
       overrideModes && overrideModes.length > 0 ? overrideModes : selectedModes
     );
     const scheduledAt = (task.scheduled_start_at || '').trim();
-    const isFutureScheduled = Boolean(scheduledAt && !isScheduledJobDue(scheduledAt));
+    const parsedSchedMs = parseScheduledStartMs(scheduledAt, task.scheduled_start_ts);
+    const effectiveSchedTs = parsedSchedMs !== null ? Math.round(parsedSchedMs / 1000) : undefined;
+    const isFutureScheduled = Boolean(
+      (scheduledAt || effectiveSchedTs) && !isScheduledJobDue(scheduledAt, Date.now(), effectiveSchedTs)
+    );
     const maxSlots = previewTenant ? Math.max(1, previewTenant.maxActiveTasks) : 99;
     let remainingFreeSlots = autoStart && !isFutureScheduled ? Math.max(0, maxSlots - runningJobsCount) : 0;
     let started = 0;
@@ -234,10 +247,11 @@ export default function App() {
         url: singleUrl,
         resolved_url_id: '',
         resolved_postid: '',
+        scheduled_start_ts: effectiveSchedTs,
       };
       const job = createMultiTaskJob(perUrlTask, modesToRun, seq, baseReadCount, shouldStartThis);
       if (isFutureScheduled) {
-        job.last_update_note = `⏰ 定时预约：${formatScheduledStartLabel(scheduledAt)}（到点自动开跑）`;
+        job.last_update_note = `⏰ 定时预约：${formatScheduledStartLabel(scheduledAt, Date.now(), effectiveSchedTs)}（到点自动开跑）`;
       } else if (!shouldStartThis && autoStart) {
         job.last_update_note = '满槽排队中 · 空出运行槽位后将自动接力启动';
       }
@@ -323,9 +337,25 @@ export default function App() {
     const modesToRun = normalizeTaskModes(
       overrideModes && overrideModes.length > 0 ? overrideModes : selectedModes
     );
+    const scheduledAt = (task.scheduled_start_at || '').trim();
+    const parsedSchedMs = parseScheduledStartMs(scheduledAt, task.scheduled_start_ts);
+    const effectiveSchedTs = parsedSchedMs !== null ? Math.round(parsedSchedMs / 1000) : undefined;
+    const isFutureScheduled = Boolean(
+      (scheduledAt || effectiveSchedTs) && !isScheduledJobDue(scheduledAt, Date.now(), effectiveSchedTs)
+    );
+    const shouldStartNow = autoStart && !isFutureScheduled;
     const seq = jobSeqRef.current++;
     const baseReadCount = 1260 + ((seq * 137) % 680);
-    const createdJob = createMultiTaskJob(task, modesToRun, seq, baseReadCount, autoStart);
+    const createdJob = createMultiTaskJob(
+      { ...task, scheduled_start_ts: effectiveSchedTs },
+      modesToRun,
+      seq,
+      baseReadCount,
+      shouldStartNow
+    );
+    if (isFutureScheduled) {
+      createdJob.last_update_note = `⏰ 定时预约：${formatScheduledStartLabel(scheduledAt, Date.now(), effectiveSchedTs)}（到点自动开跑）`;
+    }
     setMultiJobs((prev) => [createdJob, ...prev]);
 
     const nowStr = new Date().toTimeString().split(' ')[0];
@@ -336,13 +366,15 @@ export default function App() {
       id: `log-launch-${Date.now()}-${Math.random()}`,
       timestamp: nowStr,
       username: 'SCHEDULER',
-      city: autoStart ? '多任务并发队列' : '待启动队列',
+      city: isFutureScheduled ? '定时预约队列' : shouldStartNow ? '多任务并发队列' : '待启动队列',
       proxy: '每IP限用1次自动换新',
       action: 'resolve_id',
       status: 'success',
-      rcCode: autoStart ? 'RUNNING' : 'QUEUED',
+      rcCode: isFutureScheduled ? 'SCHEDULED' : shouldStartNow ? 'RUNNING' : 'QUEUED',
       latencyMs: 18,
-      detail: autoStart
+      detail: isFutureScheduled
+        ? `[定时预约] 「${createdJob.title}」(${modeNames}) 已预约 ${formatScheduledStartLabel(scheduledAt, Date.now(), effectiveSchedTs)}`
+        : shouldStartNow
         ? `[多任务启动] 已创建「${createdJob.title}」(${modeNames}) 并立即启动执行，起始公开阅读 ${baseReadCount}`
         : `[加入待启动] 已将「${createdJob.title}」(${modeNames}) 加入待启动列表（暂未运行），可继续填写下一篇后统一点「开始」`,
     };
@@ -413,12 +445,17 @@ export default function App() {
 
   const handleControlMultiJob = (jobId: string, action: MultiJobControlAction) => {
     if (action === 'start_all_pending') {
+      const nowMs = Date.now();
       setMultiJobs((prev) => {
         const maxSlots = previewTenant ? Math.max(1, previewTenant.maxActiveTasks) : 999;
         let free = Math.max(0, maxSlots - prev.filter((j) => j.status === 'running').length);
         const next = [...prev];
         for (let idx = next.length - 1; idx >= 0; idx--) {
-          if (next[idx].status === 'queued' && free > 0) {
+          if (
+            next[idx].status === 'queued' &&
+            free > 0 &&
+            isScheduledJobDue(next[idx].scheduled_start_at, nowMs, next[idx].scheduled_start_ts)
+          ) {
             next[idx] = {
               ...next[idx],
               status: 'running',
@@ -590,12 +627,22 @@ export default function App() {
       targetJob ? targetJob.enable_spintax_dedup : task.enable_spintax_dedup
     );
 
+    const likeIntervalMax = targetJob ? targetJob.like_interval_max : task.like_interval_max ?? 0;
+    const likeIntervalUnit = targetJob
+      ? targetJob.like_interval_unit
+      : task.like_interval_unit || 'seconds';
+    const likeUnitCn = likeIntervalUnit === 'minutes' ? '分钟' : '秒';
+    const likeRandomWaitSec =
+      likeIntervalMax > 0 ? generateRandomCommentIntervalSec(likeIntervalMax, likeIntervalUnit) : 0;
+
     const jobTag = targetJob ? `[${targetJob.title}] ` : '';
     const detailByMode =
       mode === 'comment'
         ? `${jobTag}[随机间隔 ${formatDurationChinese(randomWaitSec)} ≤ ${intervalMax}${unitCn}] postid=${effectivePostId} 评论成功: "${finalComment}"`
         : mode === 'like'
-        ? `${jobTag}[独立h校验通过] LikeArticle(id=${effectiveUrlId}) 点赞成功`
+        ? likeIntervalMax > 0
+          ? `${jobTag}[点赞随机间隔 ${formatDurationChinese(likeRandomWaitSec)} ≤ ${likeIntervalMax}${likeUnitCn} · 独立h通过] LikeArticle(id=${effectiveUrlId}) 点赞成功`
+          : `${jobTag}[独立h校验通过] LikeArticle(id=${effectiveUrlId}) 点赞成功`
         : `${jobTag}[鲜活IP限用2次+正文完整性校验通过] 访问文章 (${effectiveUrlId}) 有效阅读 +1`;
 
     const newLog: ExecutionLogEntry = {
@@ -684,7 +731,7 @@ export default function App() {
   // Scheduled Start Watchdog: checks due scheduled queued jobs every 2 seconds and launches automatically
   useEffect(() => {
     const hasScheduledQueued = multiJobs.some(
-      (j) => j.status === 'queued' && Boolean(j.scheduled_start_at)
+      (j) => j.status === 'queued' && Boolean(j.scheduled_start_at || j.scheduled_start_ts)
     );
     if (!hasScheduledQueued) return;
     const timer = setInterval(() => {
@@ -693,8 +740,8 @@ export default function App() {
         const hasDue = prev.some(
           (j) =>
             j.status === 'queued' &&
-            Boolean(j.scheduled_start_at) &&
-            isScheduledJobDue(j.scheduled_start_at, nowMs)
+            Boolean(j.scheduled_start_at || j.scheduled_start_ts) &&
+            isScheduledJobDue(j.scheduled_start_at, nowMs, j.scheduled_start_ts)
         );
         if (!hasDue) return prev;
         return promoteOldestQueuedIfSlotFree(prev, nowMs);
@@ -897,7 +944,7 @@ export default function App() {
       />
 
       {/* Strict 3-Zone Top Bar Contract (hidden in pure Tenant Workspace preview) */}
-      {!(previewTenant && activeTab === 'console') && (
+      {!(previewTenant && activeTab === 'console') && activeTab !== 'guide' && (
       <header className="sticky top-0 z-30 bg-[#0C0809]/85 backdrop-blur-xl border-b border-orange-500/15 px-4 sm:px-6 py-3 flex flex-wrap md:flex-nowrap items-center justify-between gap-y-2 gap-x-8">
         {/* Zone 1: Brand Emblem + Wordmark */}
         <a
@@ -1010,7 +1057,18 @@ export default function App() {
 
       {/* Main Content Workspace */}
       <main className="relative z-10 flex-1 max-w-[1360px] w-full mx-auto px-4 sm:px-6 py-5 space-y-5">
-        {previewTenant && activeTab === 'console' ? (
+        {activeTab === 'guide' ? (
+          <VipGuideView
+            defaultBrandTitle={
+              previewTenant?.vipBrandTitle?.trim() || '东财声量 · 独享增效中枢'
+            }
+            defaultBadgeLabel={
+              previewTenant?.vipBadgeLabel?.trim() || '机构独享席位'
+            }
+            defaultAccessUrl="https://vip.zjacai.com"
+            onBack={() => setActiveTab(previewTenant ? 'console' : 'tenants')}
+          />
+        ) : previewTenant && activeTab === 'console' ? (
           <CustomerWorkspaceView
             tenant={previewTenant}
             task={task}
@@ -1030,6 +1088,7 @@ export default function App() {
             logs={logs}
             perfBuckets={perfBuckets}
             shareAdminAccountPool={saasSettings.shareAdminAccountPool}
+            onOpenVipGuide={() => setActiveTab('guide')}
             onExitPreview={() => setPreviewTenantId(null)}
           />
         ) : (
@@ -1332,6 +1391,10 @@ export default function App() {
             setTenants={setTenants}
             saasSettings={saasSettings}
             setSaasSettings={setSaasSettings}
+            proxyIpUnitPriceRmb={settings.proxy_ip_unit_price_rmb}
+            onUpdateProxyIpUnitPriceRmb={(perIpRmb) =>
+              setSettings((prev) => ({ ...prev, proxy_ip_unit_price_rmb: perIpRmb }))
+            }
             adminReadyAccountsCount={poolCapacity.availableAccounts}
             adminLikeHCount={poolCapacity.availableLikeH}
             previewTenantId={previewTenantId}
@@ -1350,6 +1413,7 @@ export default function App() {
             }}
             onExportFullZip={handleExportFullZip}
             onExportPatchZip={handleExportUpgradePatchZip}
+            onOpenVipGuide={() => setActiveTab('guide')}
           />
         )}
 

@@ -717,28 +717,63 @@ export function computeNaturalPacingPlan(
 }
 
 /**
+ * Parses a scheduled start specification into epoch milliseconds.
+ * Prefers unambiguous epoch timestamp (scheduledStartTs in seconds or ms) when supplied,
+ * otherwise parses local "YYYY-MM-DDTHH:MM[:SS]" reliably in local time or ISO strings with offset.
+ */
+export function parseScheduledStartMs(
+  scheduledStartAt?: string | null,
+  scheduledStartTs?: number | null
+): number | null {
+  if (typeof scheduledStartTs === 'number' && Number.isFinite(scheduledStartTs) && scheduledStartTs > 0) {
+    return scheduledStartTs > 1e11 ? scheduledStartTs : Math.round(scheduledStartTs * 1000);
+  }
+  const raw = String(scheduledStartAt || '').trim();
+  if (!raw) return null;
+  // Explicit naive local datetime (from <input type="datetime-local">): YYYY-MM-DDTHH:MM[:SS]
+  const localMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (localMatch) {
+    const dt = new Date(
+      Number(localMatch[1]),
+      Number(localMatch[2]) - 1,
+      Number(localMatch[3]),
+      Number(localMatch[4]),
+      Number(localMatch[5]),
+      Number(localMatch[6] || 0),
+      0
+    );
+    const ms = dt.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
  * Evaluates whether a scheduled job's start timestamp is due.
- * Empty / invalid timestamps are treated as immediately due.
+ * Empty timestamps are immediately due; malformed non-empty timestamps return false (fail-safe, never fire prematurely).
  */
 export function isScheduledJobDue(
   scheduledStartAt?: string | null,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  scheduledStartTs?: number | null
 ): boolean {
+  const hasTs = typeof scheduledStartTs === 'number' && Number.isFinite(scheduledStartTs) && scheduledStartTs > 0;
   const raw = String(scheduledStartAt || '').trim();
-  if (!raw) return true;
-  const parsed = Date.parse(raw);
-  if (!Number.isFinite(parsed)) return true;
-  return parsed <= nowMs;
+  if (!hasTs && !raw) return true;
+  const targetMs = parseScheduledStartMs(raw, scheduledStartTs);
+  if (targetMs === null) return false;
+  return targetMs <= nowMs;
 }
 
 export function formatScheduledStartLabel(
   scheduledStartAt?: string | null,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  scheduledStartTs?: number | null
 ): string {
   const raw = String(scheduledStartAt || '').trim();
-  if (!raw) return '';
-  const parsed = Date.parse(raw);
-  if (!Number.isFinite(parsed)) return raw;
+  const parsed = parseScheduledStartMs(raw, scheduledStartTs);
+  if (parsed === null) return raw;
   const d = new Date(parsed);
   const pad = (n: number) => String(n).padStart(2, '0');
   const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
